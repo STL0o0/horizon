@@ -537,6 +537,13 @@ public final class VanillaMobAiOracle {
             out.println("FOX_ALERT second " + alert.invoke(sleep));
             clear.invoke(fox);
             out.println("FOX_ALERT cleared " + alert.invoke(sleep));
+            var difficulty = level().getDifficulty();
+            try {
+                setDifficulty(net.minecraft.world.Difficulty.PEACEFUL, true);
+                out.println("FOX_ALERT peaceful " + alert.invoke(sleep));
+            } finally {
+                setDifficulty(difficulty, true);
+            }
         }
 
         void run(Scenario s, ServerLevel level) throws Exception {

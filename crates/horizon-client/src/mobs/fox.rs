@@ -870,16 +870,21 @@ fn has_shelter(m: &Mob, w: &MobWorld) -> bool {
 /// A trusted player never masks another player who would wake the fox.
 fn alertable_players<'a>(
     m: &Mob,
+    peaceful: bool,
     mut players: impl Iterator<Item = &'a super::PlayerView>,
     visibility: impl Fn(&super::PlayerView) -> f64,
 ) -> bool {
+    // Combat targeting excludes players in Peaceful.
+    if peaceful {
+        return false;
+    }
     let area = m.bounds().inflate(Vec3::new(12.0, 6.0, 12.0));
     players.any(|p| {
         p.alive
             && !p.creative
             && !p.spectator
             && !p.hidden
-            && !p.entity_invulnerable
+            && !p.invulnerable
             && !p.allies.contains(&m.id)
             && !p.sleeping
             && !p.sneaking
@@ -916,12 +921,8 @@ fn alertable(m: &Mob, w: &MobWorld) -> bool {
                 _ => true,
             }
     });
-    if mob || w.difficulty.base == 0 {
-        // Combat targeting excludes players in Peaceful.
-        return mob;
-    }
     let players = w.level_players().map(|(_, p)| p);
-    alertable_players(m, players, |p| {
+    mob || alertable_players(m, w.difficulty.base == 0, players, |p| {
         w.player_visibility(p, m.id, p.visibility_percent(&m.kind.id))
     })
 }

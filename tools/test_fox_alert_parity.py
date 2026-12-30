@@ -58,7 +58,7 @@ def main():
 
 def observations(text):
     rows = re.findall(r"FOX_ALERT (\w+) (true|false)", text)
-    if [key for key, _ in rows] != ["stranger", "first", "second", "cleared"]:
+    if [key for key, _ in rows] != ["stranger", "first", "second", "cleared", "peaceful"]:
         raise ValueError(f"Missing or duplicate fox observations: {rows}")
     return dict(rows)
 
