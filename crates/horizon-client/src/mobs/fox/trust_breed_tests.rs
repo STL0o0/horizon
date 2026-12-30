@@ -19,3 +19,23 @@ fn a_baby_fox_trusts_both_players_who_fed_its_parents() {
     trust_breeders(&mut none, None, None);
     assert_eq!(trusted_entities(&none).count(), 0);
 }
+
+#[test]
+fn a_players_presence_only_alerts_foxes_that_do_not_trust_them() {
+    let mut player = crate::mobs::world::test_player(Vec3::new(1.0, 0.0, 0.0));
+    let mut fox = test_fox();
+    let first = [1, 2, 3, 4];
+    let second = [5, 6, 7, 8];
+    trust_breeders(&mut fox, Some(first), Some(second));
+
+    for uuid in [first, second] {
+        player.uuid = uuid;
+        assert!(!can_alert_fox(&fox, &player));
+        assert!(can_alert_fox(&test_fox(), &player));
+    }
+    player.uuid = [1, 2, 3, 5];
+    assert!(can_alert_fox(&fox, &player));
+    player.uuid = first;
+    clear_trusted(&mut fox);
+    assert!(can_alert_fox(&fox, &player));
+}
