@@ -1,0 +1,50 @@
+name: Check fox behavior against 26.4.1
+on:
+  push:
+    branches: ['ci/fox-32046-vanilla-bounds']
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Inspect the pinned server on the ephemeral runner
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          sha=20079a472e74225dc17f924ae69eb7710b372f58
+          curl -fsSL --retry 2 "https://piston-data.mojang.com/v1/objects/$sha/server.jar" -o server.jar
+          echo "$sha  server.jar" | sha1sum -c -
+          unzip -p server.jar 'META-INF/versions/*/server-*.jar' > game.jar
+          python3 - <<'PY'
+          import re, subprocess
+          fox = 'net.minecraft.world.entity.animal.fox.Fox'
+          def method(cls, name):
+              output = subprocess.check_output(['javap','-classpath','game.jar','-c','-p',fox+'$'+cls], text=True)
+              parts = re.split(r'(?m)^  (?=\S)',output)
+              part = next(p for p in parts if (' '+name+'(') in p)
+              calls = re.findall(r'// (?:InterfaceMethod|Method) ([^:]+):',part)
+              print(cls, name, 'calls', [x.split('/')[-1] for x in calls])
+              return part
+          def inspect(cls):
+              return subprocess.check_output(['javap','-classpath','game.jar','-c','-p',cls],text=True)
+          behavior = inspect(fox+'$FoxBehaviorGoal')
+          print('Targeting options:',re.findall(r'TargetingConditions\.(\w+):',behavior))
+          print('Bounding box expansion:',re.findall(r'// double ([.\d]+)d',behavior.split('boolean alertable(')[-1].split('AABB.inflate')[0]))
+          for cls in ['net.minecraft.world.entity.Entity','net.minecraft.world.entity.player.Player','net.minecraft.world.entity.LivingEntity']:
+              for part in re.split(r'(?m)^  (?=\S)',inspect(cls)):
+                  if ' boolean isDiscrete(' in part:
+                      print(cls, 'isDiscrete calls',re.findall(r'// (?:InterfaceMethod|Method) ([^:]+):',part))
+          test = method('FoxAlertableEntitiesSelector','test')
+          print('Sleeping or discrete entities excluded:',bool(re.search(r'isSleeping:.*\n\s*\d+: ifne\s+(\d+).*?isDiscrete:.*?ifne\s+\1.*?\1: iconst_0',test,re.S)))
+          print('Branches after sleep and discrete checks:',re.findall(r'(isSleeping|isDiscrete):[^\n]+\n\s*\d+: (if\w+\s+\d+)',test))
+          print('False result offsets:',re.findall(r'(\d+): iconst_0\s+\d+: ireturn',test))
+          alert = method('FoxBehaviorGoal','alertable')
+          sleep = method('SleepGoal','canSleep')
+          for name in ['canUse','canContinueToUse']:
+              assert 'canSleep:' in method('SleepGoal',name)
+          assert 'alertable:' in sleep
+          assert 'getNearbyEntities' in alert or 'getEntitiesOfClass' in alert
+          assert re.search(r'trusts:.*\n\s*\d+: ifeq\s+\d+\s+\d+: iconst_0\s+\d+: ireturn',test), 'check trust branch manually'
+          print('Confirmed: trust returns false from the alert selector. Both sleep goal paths check canSleep.')
+          PY
