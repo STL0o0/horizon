@@ -42,6 +42,17 @@ fn a_players_presence_only_alerts_foxes_that_do_not_trust_them() {
     assert!(!alertable_players(&fox, [&stranger].into_iter(), |_| 0.0));
     stranger.sneaking = true;
     assert!(!alerts(&[&stranger]));
+    stranger.sneaking = false;
+    stranger.sleeping = true;
+    assert!(!alerts(&[&stranger]));
+    stranger.sleeping = false;
+    stranger.entity_invulnerable = true;
+    assert!(!alerts(&[&stranger]));
+    assert!(alerts(&[&test_player(Vec3::new(12.0, 0.0, 0.0))]));
+    assert!(!alerts(&[&test_player(Vec3::new(12.1, 0.0, 0.0))]));
+    // The player's head enters the inflated box even with their feet below it.
+    assert!(alerts(&[&test_player(Vec3::new(0.0, -7.0, 0.0))]));
+    assert!(!alerts(&[&test_player(Vec3::new(0.0, -8.0, 0.0))]));
     clear_trusted(&mut fox);
     assert!(alertable_players(&fox, [&first].into_iter(), |_| 1.0));
 }

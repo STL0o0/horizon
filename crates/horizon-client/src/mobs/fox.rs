@@ -873,14 +873,18 @@ fn alertable_players<'a>(
     mut players: impl Iterator<Item = &'a super::PlayerView>,
     visibility: impl Fn(&super::PlayerView) -> f64,
 ) -> bool {
+    let area = m.bounds().inflate(Vec3::new(12.0, 6.0, 12.0));
     players.any(|p| {
         p.alive
             && !p.creative
             && !p.spectator
             && !p.hidden
+            && !p.entity_invulnerable
+            && !p.allies.contains(&m.id)
+            && !p.sleeping
             && !p.sneaking
+            && p.bounds.intersects(area)
             && !trusts(m, p.uuid)
-            && (p.position.y - m.position.y).abs() <= 6.0
             && {
                 let range = (12.0 * visibility(p)).max(2.0);
                 m.distance_sqr(p.position) <= range * range
@@ -912,8 +916,12 @@ fn alertable(m: &Mob, w: &MobWorld) -> bool {
                 _ => true,
             }
     });
+    if mob || w.difficulty.base == 0 {
+        // Combat targeting excludes players in Peaceful.
+        return mob;
+    }
     let players = w.level_players().map(|(_, p)| p);
-    mob || alertable_players(m, players, |p| {
+    alertable_players(m, players, |p| {
         w.player_visibility(p, m.id, p.visibility_percent(&m.kind.id))
     })
 }
