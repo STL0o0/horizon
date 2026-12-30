@@ -1,0 +1,37 @@
+name: Fox parity ledger-final
+on:
+  push:
+    branches: ['ci/fox-proof-ledger-final']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9bc6e23a51cf89bad3352d7000d4d2e3acfc923a
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Prepare pinned server
+        shell: bash
+        run: |
+          sha=$(jq -r .minecraft.server_sha1 research-lock.json)
+          curl -fsSL --retry 2 https://piston-data.mojang.com/v1/objects/$sha/server.jar -o "$RUNNER_TEMP/server.jar"
+          echo "$sha  $RUNNER_TEMP/server.jar" | sha1sum -c -
+          unzip -p "$RUNNER_TEMP/server.jar" 'META-INF/versions/*/server-*.jar' > "$RUNNER_TEMP/game.jar"
+          echo "$JAVA_HOME_25_X64/bin" >> "$GITHUB_PATH"
+      - name: Check fox parity
+        shell: bash
+        run: |
+          python3 tools/port_ledger.py build --jar "$RUNNER_TEMP/game.jar" > "$RUNNER_TEMP/build.log"
+          python3 tools/port_ledger.py where Fox.FoxAlertableEntitiesSelector.test
+          python3 tools/port_ledger.py check --base 52e0bd15598f2b333441ef992e5fa4d3b5d820c9 > "$RUNNER_TEMP/gaps.log"
+          grep -i fox "$RUNNER_TEMP/gaps.log" | head -30 || true
+          python3 tools/port_ledger.py map-check --rust-only
+          python3 tools/parity.py --list | grep fox_alert
