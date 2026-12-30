@@ -1,0 +1,47 @@
+name: Fox parity compare1
+on:
+  push:
+    branches: ['ci/fox-review-8016261']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 801626131e36e0e2a6b35fe7a19107f7a1322b0f
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Prepare pinned server
+        shell: bash
+        run: |
+          sha=$(jq -r .minecraft.server_sha1 research-lock.json)
+          curl -fsSL --retry 2 https://piston-data.mojang.com/v1/objects/$sha/server.jar -o "$RUNNER_TEMP/server.jar"
+          echo "$sha  $RUNNER_TEMP/server.jar" | sha1sum -c -
+          unzip -p "$RUNNER_TEMP/server.jar" 'META-INF/versions/*/server-*.jar' > "$RUNNER_TEMP/game.jar"
+          echo "$JAVA_HOME_25_X64/bin" >> "$GITHUB_PATH"
+      - name: Check fox parity
+        shell: bash
+        run: |
+          set -e
+          root=".local/minecraft/26.4.1/jars"
+          mkdir -p "$root"
+          cp "$RUNNER_TEMP/server.jar" "$root/server.jar"
+          javap -p -classpath "$RUNNER_TEMP/game.jar" net.minecraft.world.entity.animal.fox.Fox | grep -i trust
+          javap -p -classpath "$RUNNER_TEMP/game.jar" 'net.minecraft.world.entity.animal.fox.Fox$FoxBehaviorGoal' | grep -i alert
+          export HORIZON_NO_AUDIO=1 HORIZON_LAUNCHER_NO_SELF_UPDATE=1
+          export HORIZON_HOME="$RUNNER_TEMP/home" HORIZON_LAUNCHER_HOME="$RUNNER_TEMP/launcher"
+          export XDG_DATA_HOME="$RUNNER_TEMP/data" XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          HOSTED=true HORIZON_NO_SCCACHE=1 tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev
+          rustup default stable
+          rustfmt --edition 2024 --config skip_children=true --check crates/horizon-client/src/mobs/fox.rs crates/horizon-client/src/mobs/fox/trust_breed_tests.rs
+          python3 tools/test_fox_alert_parity.py || {
+            for log in .local/fox-alert-parity/*.log; do tail -35 "$log"; done
+            exit 1
+          }
