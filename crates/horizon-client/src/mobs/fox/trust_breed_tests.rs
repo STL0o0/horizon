@@ -53,6 +53,22 @@ fn a_players_presence_only_alerts_foxes_that_do_not_trust_them() {
     // The player's head enters the inflated box even with their feet below it.
     assert!(alerts(&[&test_player(Vec3::new(0.0, -7.0, 0.0))]));
     assert!(!alerts(&[&test_player(Vec3::new(0.0, -8.0, 0.0))]));
+    let nearby = |fox: &Mob, uuid| {
+        let mut player = test_player(Vec3::new(1.0, 0.0, 0.0));
+        player.uuid = uuid;
+        alertable_players(fox, [&player].into_iter(), |_| 1.0)
+    };
+    for (name, uuid) in [
+        ("stranger", stranger.uuid),
+        ("first", first.uuid),
+        ("second", second.uuid),
+    ] {
+        let alert = nearby(&fox, uuid);
+        println!("FOX_ALERT {name} {alert}");
+        assert_eq!(alert, name == "stranger");
+    }
     clear_trusted(&mut fox);
-    assert!(alertable_players(&fox, [&first].into_iter(), |_| 1.0));
+    let cleared = nearby(&fox, first.uuid);
+    println!("FOX_ALERT cleared {cleared}");
+    assert!(cleared);
 }
