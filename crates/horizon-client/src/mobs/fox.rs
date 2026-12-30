@@ -897,6 +897,7 @@ fn alertable(m: &Mob, w: &MobWorld) -> bool {
             && !p.spectator
             && !p.hidden
             && !p.sneaking
+            && !trusts(m, p.uuid)
             && (p.position.y - y).abs() <= 6.0
             && {
                 let range = (12.0 * w.player_visibility(p, m.id, p.visibility_percent(&m.kind.id)))
