@@ -5,6 +5,8 @@ name: self-check
 # repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
 # crates in the fork's Actions cache (docs/ci-runners.md#forks).
 on:
+  push:
+    branches: ['ci/32199-b6496418']
   workflow_dispatch:
     inputs:
       upstream:
@@ -31,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: b6496418845ef3ef0e9cba732580b544972fa6f5
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -65,6 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: b6496418845ef3ef0e9cba732580b544972fa6f5
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -101,6 +105,34 @@ jobs:
           sudo chmod 600 /mnt/self-check.swap
           sudo mkswap /mnt/self-check.swap > /dev/null
           sudo swapon /mnt/self-check.swap
+      - name: Verify the checked out revision
+        run: test "$(git rev-parse HEAD)" = "b6496418845ef3ef0e9cba732580b544972fa6f5"
+      - name: Check client and renderer
+        if: matrix.part == 'clippy'
+        run: cargo check --locked -p horizon-client -p horizon-client-render
+      - name: Check port ledger
+        if: matrix.part == 'rules'
+        run: |
+          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
+          hash=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["client_sha1"])')
+          curl -fsSL --retry 3 "https://piston-data.mojang.com/v1/objects/$hash/client.jar" -o "$RUNNER_TEMP/client.jar"
+          echo "$hash  $RUNNER_TEMP/client.jar" | sha1sum --check
+          python3 tools/port_ledger.py build --jar "$RUNNER_TEMP/client.jar"
+          python3 tools/port_ledger.py check --base "$BASE"
+      - name: Verify the shader progress regression individually
+        if: matrix.part == 'client-tests' || matrix.part == 'client-lib-tests'
+        shell: bash
+        run: |
+          if [[ "$PART" == client-tests ]]; then
+            crate=horizon-client
+            case_name=shader_overlay_reports_pipeline_progress
+          else
+            crate=horizon-client-render
+            case_name=shader_progress_counts_finished_pipelines_only
+          fi
+          cargo test --locked -p "$crate" --lib "$case_name" | tee "$RUNNER_TEMP/individual.log"
+          grep -F "::$case_name ... ok" "$RUNNER_TEMP/individual.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/individual.log"
       - name: Run this part
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
@@ -121,6 +153,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: b6496418845ef3ef0e9cba732580b544972fa6f5
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
