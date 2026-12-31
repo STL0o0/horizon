@@ -5,6 +5,8 @@ name: self-check
 # repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
 # crates in the fork's Actions cache (docs/ci-runners.md#forks).
 on:
+  push:
+    branches: ['ci/startup-review-32527']
   workflow_dispatch:
     inputs:
       upstream:
@@ -31,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 02ec39a4095eadb34f311b3325f21b563ee2896f
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -65,6 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 02ec39a4095eadb34f311b3325f21b563ee2896f
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -121,6 +125,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 02ec39a4095eadb34f311b3325f21b563ee2896f
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
