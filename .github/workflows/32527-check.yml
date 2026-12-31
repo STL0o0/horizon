@@ -103,6 +103,7 @@ jobs:
         if: matrix.part == 'client-tests'
         shell: bash
         run: |
+          rustfmt --edition 2024 --check --config skip_children=true crates/horizon-client/src/lan/recipe_snapshot.rs crates/horizon-client/src/game.rs crates/horizon-client/src/game/world/world_rest.rs crates/horizon-client/src/game/network/lan/sync.rs crates/horizon-client/src/game/world/integrated.rs crates/horizon-client/src/game/interface/dedicated/startup.rs
           cargo test --locked -p horizon-client --lib only_matching_recipe_content_skips_the_vanilla_preload | tee "$RUNNER_TEMP/preload-test.log"
           grep -F "1 passed; 0 failed" "$RUNNER_TEMP/preload-test.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
