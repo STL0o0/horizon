@@ -267,9 +267,13 @@ pub fn system_proxy_for_programs(command: &mut std::process::Command) {
 /// Whether the Windows manual setting, rather than the launcher field or environment, is active.
 pub fn using_windows_proxy() -> bool {
     #[cfg(windows)]
-    return setting().is_none() && windows_proxy::available();
+    {
+        setting().is_none() && windows_proxy::available()
+    }
     #[cfg(not(windows))]
-    false
+    {
+        false
+    }
 }
 
 /// Why `spec` can't be used as a proxy, or None when it can (empty means none).

@@ -109,10 +109,8 @@ impl ManualProxy {
                 entries.push(pattern.to_owned());
             }
         }
-        if let Ok(existing) = std::env::var("NO_PROXY") {
-            if !existing.trim().is_empty() {
-                entries.push(existing);
-            }
+        if let Some(existing) = std::env::var("NO_PROXY").ok().filter(|v| !v.trim().is_empty()) {
+            entries.push(existing);
         }
         Some(entries.join(","))
     }
@@ -135,10 +133,13 @@ fn address_for(address: &str, socks: bool) -> Option<String> {
 }
 
 fn host_port(pattern: &str) -> (&str, Option<u16>) {
-    if let Some((host, port)) = pattern.rsplit_once(':')
-        && (!host.contains(':') || host.ends_with(']'))
-        && let Ok(port) = port.parse::<u16>()
-    {
+    if let Some((host, port)) = pattern.rsplit_once(':').and_then(|(host, port)| {
+        if !host.contains(':') || host.ends_with(']') {
+            port.parse::<u16>().ok().map(|port| (host, port))
+        } else {
+            None
+        }
+    }) {
         return (host.trim_matches(['[', ']']), Some(port));
     }
     (pattern.trim_matches(['[', ']']), None)
@@ -209,9 +210,7 @@ fn env_set() -> bool {
 fn current() -> Option<ManualProxy> {
     static CACHE: Mutex<Option<(Instant, Option<ManualProxy>)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((at, proxy)) = &*cache
-        && at.elapsed() < REFRESH
-    {
+    if let Some((_, proxy)) = cache.as_ref().filter(|(at, _)| at.elapsed() < REFRESH) {
         return proxy.clone();
     }
     let proxy = RegKey::predef(HKEY_CURRENT_USER)
