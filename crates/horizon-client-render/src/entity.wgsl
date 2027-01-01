@@ -229,6 +229,7 @@ struct CloudInfo {
     offset: vec4<f32>,
     colors: array<vec4<f32>, 4>,
     faces: array<vec4<u32>, 4>,
+    camera_cell: vec4<i32>,
 }
 @group(1) @binding(0) var<uniform> cloud: CloudInfo;
 struct CloudCorner {
@@ -264,9 +265,9 @@ struct CloudOut {
         // where present, also replaces the exterior faces of its camera-centred rings.
         var skip = face >= 6u && face < 12u;
         if cloud.offset.w > 0.0 {
-            let cell = vec2(f32(bitcast<i32>(quad) >> 18u), f32(bitcast<i32>(quad << 14u) >> 18u));
-            let rel = abs(cell - floor(-cloud.offset.xz / 12.0));
-            skip = skip || rel.x + rel.y <= cloud.offset.w;
+            let cell = vec2(bitcast<i32>(quad) >> 18u, bitcast<i32>(quad << 14u) >> 18u);
+            let rel = abs(cell - cloud.camera_cell.xy);
+            skip = skip || f32(rel.x + rel.y) <= cloud.offset.w;
         }
         if skip {
             return CloudOut(vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0), 0.0);

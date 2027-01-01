@@ -242,17 +242,22 @@ fn reference_instances(
     camera_ring: bool,
 ) -> Vec<u32> {
     let (w, h, filled) = input.texture;
-    let camera = [offset[0], offset[2]].map(|o| (-o / 12.).floor() as i32);
-    // The camera's drift and place put the origin at these cells of the texture.
+    // Independently recover the mesh origin and camera's actual cell in world-space
+    // double precision. The f32 vertex offset can round across a cell boundary.
     let drift = crate::clouds::drift(input.time, input.partial_tick, *w) * 0.030_000_001;
+    let sampled = [input.camera.x + drift, input.camera.z + 3.96];
     let origin = [
-        input.camera.x + drift + f64::from(offset[0]),
-        input.camera.z + 3.96 + f64::from(offset[2]),
+        sampled[0] + f64::from(offset[0]),
+        sampled[1] + f64::from(offset[2]),
     ]
-    .map(|o| (o / 12.).round() as i32);
+    .map(|o| (o / 12.).round() as i64);
+    let camera = [
+        ((sampled[0] / 12.).floor() as i64 - origin[0]) as i32,
+        ((sampled[1] / 12.).floor() as i64 - origin[1]) as i32,
+    ];
     let filled = |x: i32, z: i32| {
-        let (x, z) = (origin[0] + x, origin[1] + z);
-        filled[(z.rem_euclid(*h as i32) * *w as i32 + x.rem_euclid(*w as i32)) as usize]
+        let (x, z) = (origin[0] + i64::from(x), origin[1] + i64::from(z));
+        filled[(z.rem_euclid(i64::from(*h)) * i64::from(*w) + x.rem_euclid(i64::from(*w))) as usize]
     };
     let mut out = Vec::new();
     for (rx, rz) in crate::clouds::cells(radius) {
@@ -596,6 +601,11 @@ fn translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer() {
         16,
         (0..256).map(|i| (i * 7 + i / 16 * 3) % 5 < 3).collect(),
     );
+    let odd = (
+        5,
+        16,
+        (0..80).map(|i| i % 5 != 1 && (i / 5 + i) % 3 != 0).collect(),
+    );
     // Three filled cells ending immediately before the camera's cell, the reported
     // above-layer case in #32783. Also check its reflection below the layer.
     let line = (
@@ -620,15 +630,20 @@ fn translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer() {
         }
         let range = if gpu { 64 } else { 4 };
         let height = f64::from(CLOUD_HEIGHT);
-        for (texture, x, y, z, line_case) in [
-            (&random, 13., height + 2., 13., false),
-            (&random, 25., height + 2., 37., false),
-            (&random, 37., height + 1., 41., false),
-            (&random, 43., height + 3., 25., false),
-            (&random, 25., height + 4.01, 37., false),
-            (&random, 43., height - 0.01, 25., false),
-            (&line, 6., height + 4.1, 42., true),
-            (&line, 6., height - 0.1, 42., true),
+        for (texture, x, y, z, line_case, initial_x) in [
+            (&random, 13., height + 2., 13., false, 1.),
+            (&random, 25., height + 2., 37., false, 1.),
+            (&random, 37., height + 1., 41., false, 1.),
+            (&random, 43., height + 3., 25., false, 1.),
+            (&random, 25., height + 4.01, 37., false, 1.),
+            (&random, 43., height - 0.01, 25., false, 1.),
+            (&line, 6., height + 4.1, 42., true, 1.),
+            (&line, 6., height - 0.1, 42., true, 1.),
+            // Wrap a five-cell texture from origin 4 to 0, with the old mesh still drawn:
+            // -11.999999 becomes -24.0 after applying the one-cell displacement in f32.
+            (&odd, 35.999999, height + 4.01, 13., false, 13.),
+            // At the reverse snap boundary the current offset can itself round onto -48.
+            (&random, 47.999999, height - 0.01, 13., false, 49.),
         ] {
             let input = |x, z| Input {
                 texture,
@@ -669,7 +684,7 @@ fn translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer() {
                     )
                     .unwrap()
                 };
-                prepare(&input(1., 1.));
+                prepare(&input(initial_x, 1.));
                 let (count, uniform) = prepare(&camera);
                 (count, uniform, None)
             };

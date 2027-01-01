@@ -55,10 +55,12 @@ impl Near {
             return Some(());
         }
         let (mesh, current) = input.state();
-        let relative = [uniform.offset[0], uniform.offset[2]].map(|o| (-o / 12.0).floor() as i32);
+        // The f32 offset can round onto a cell edge, especially for a stand-in mesh.
+        // Keep the exact cell used by the far-stream shader's skip test.
+        let relative = [uniform.camera_cell[0], uniform.camera_cell[1]];
         let camera = [
-            mesh.cell_x + (-current.offset[0] / 12.0).floor() as i64,
-            mesh.cell_z + (-current.offset[2] / 12.0).floor() as i64,
+            mesh.cell_x + i64::from(current.camera_cell[0]),
+            mesh.cell_z + i64::from(current.camera_cell[1]),
         ];
         let radius = RING.min(mesh.radius);
         let key = Key {

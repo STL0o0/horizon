@@ -236,6 +236,8 @@ pub(crate) struct Uniform {
     colors: [[f32; 4]; 4],
     /// [`FACE_BITS`].
     faces: [[u32; 4]; 4],
+    /// Exact camera cell relative to the mesh origin (X, Z, two padding words).
+    camera_cell: [i32; 4],
 }
 
 impl Uniform {
@@ -274,8 +276,11 @@ impl Input<'_> {
         let (tw, th) = (f64::from(*w) * 12.0, f64::from(*h) * 12.0);
         x -= (x / tw).floor() * tw;
         z -= (z / th).floor() * th;
-        let cell_x = (x / 12.0).floor() as i64 / SNAP_CELLS * SNAP_CELLS;
-        let cell_z = (z / 12.0).floor() as i64 / SNAP_CELLS * SNAP_CELLS;
+        let camera_x = (x / 12.0).floor() as i64;
+        let camera_z = (z / 12.0).floor() as i64;
+        let cell_x = camera_x / SNAP_CELLS * SNAP_CELLS;
+        let cell_z = camera_z / SNAP_CELLS * SNAP_CELLS;
+        let relative = [(camera_x - cell_x) as i32, (camera_z - cell_z) as i32];
         let bottom = (f64::from(self.height) - self.camera.y) as f32;
         // In fast mode every filled cell emits the same flat double-sided quad regardless of
         // camera height, so vertical movement through the cloud layer needs no mesh rebuild.
@@ -288,10 +293,7 @@ impl Input<'_> {
             // layer; outside it the cells' outer faces hide them, and `WALL_CELLS` has the walls of
             // every cell the camera may be in, so the mesh need not follow the camera there.
             let (sub_x, sub_z) = if top && bottom_face {
-                (
-                    (x / 12.0).floor() as i32 - cell_x as i32,
-                    (z / 12.0).floor() as i32 - cell_z as i32,
-                )
+                (relative[0], relative[1])
             } else {
                 (0, 0)
             };
@@ -324,6 +326,7 @@ impl Input<'_> {
                 ],
                 colors,
                 faces: FACE_BITS,
+                camera_cell: [relative[0], relative[1], 0, 0],
             },
         )
     }
@@ -1141,6 +1144,8 @@ impl Rebuild {
                 let mut stood = uniform;
                 stood.offset[0] -= (x * 12) as f32;
                 stood.offset[2] -= (z * 12) as f32;
+                stood.camera_cell[0] += x as i32;
+                stood.camera_cell[1] += z as i32;
                 let quads = drawn.quads;
                 // The cells it lacks are past the fog only this far from its origin
                 // (`MARGIN_CELLS`). The offset is the camera's position from it, negated.
