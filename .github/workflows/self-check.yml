@@ -6,8 +6,8 @@ permissions:
   contents: read
 jobs:
   actual-ios-sandbox:
-    runs-on: macos-15
-    timeout-minutes: 50
+    runs-on: macos-14
+    timeout-minutes: 35
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
