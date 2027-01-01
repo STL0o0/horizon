@@ -5,6 +5,7 @@ use crate::gfx::{frame_targets, submit};
 use crate::mesher::Vertex;
 
 pub(crate) mod gpu;
+pub(crate) mod near;
 
 // The offscreen parity test compares the actual streams bound for both draws.
 const READBACK: wgpu::BufferUsages = if cfg!(test) {
@@ -1072,6 +1073,7 @@ impl Target<'_> {
 #[derive(Default)]
 pub(crate) struct Rebuild {
     pub gpu: gpu::Builder,
+    pub near: near::Near,
     drawn: Option<Drawn>,
     pending: Option<std::thread::JoinHandle<Option<Built>>>,
     /// The texture's copy a build on another thread reads, and which texture it copied.
@@ -1090,6 +1092,7 @@ impl Rebuild {
     /// Builds the mesh again on the next `prepare`.
     pub fn forget(&mut self) {
         self.gpu.forget();
+        self.near.forget();
         self.drawn = None;
         self.pending = None;
     }
@@ -1740,7 +1743,8 @@ mod tests {
             };
             let bottom = uniform.offset[1];
             let mut out = Vec::new();
-            for (dx, dz) in cells(key.radius) {
+            for (rx, rz) in cells(key.radius) {
+                let (dx, dz) = (rx + key.sub_x, rz + key.sub_z);
                 let (cx, cz) = (key.cell_x + i64::from(dx), key.cell_z + i64::from(dz));
                 if !filled(cx, cz) {
                     continue;
@@ -1761,7 +1765,7 @@ mod tests {
                     !filled(cx - 1, cz),
                     !filled(cx + 1, cz),
                 ];
-                let mut mask = face_mask(dx - key.sub_x, dz - key.sub_z, bottom, empty);
+                let mut mask = face_mask(rx, rz, bottom, empty);
                 if !(key.top && key.bottom) {
                     // Outside the layer: the walls of every cell the camera may be in.
                     for camera in -1..=4 {
