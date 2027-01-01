@@ -5,6 +5,8 @@ name: self-check
 # repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
 # crates in the fork's Actions cache (docs/ci-runners.md#forks).
 on:
+  push:
+    branches: ['ci/31556-d2f036f5']
   workflow_dispatch:
     inputs:
       upstream:
@@ -31,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: d2f036f57116b633e25054a42dd855939a619cd2
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -38,8 +41,8 @@ jobs:
       - name: Which parts does this branch need?
         id: parts
         run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" main
-          base=$(git rev-parse FETCH_HEAD)
+          test "$(git rev-parse HEAD)" = "d2f036f57116b633e25054a42dd855939a619cd2"
+          base=a5d1281dc241eaa00086c34ef60c9ca3f8398a3f
           parts=$(python3 tools/pr_ready.py --base "$base" --list-parts)
           printf 'base=%s\nparts=%s\n' "$base" "$parts" | tee -a "$GITHUB_OUTPUT"
   part:
@@ -65,6 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: d2f036f57116b633e25054a42dd855939a619cd2
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -101,6 +105,25 @@ jobs:
           sudo chmod 600 /mnt/self-check.swap
           sudo mkswap /mnt/self-check.swap > /dev/null
           sudo swapon /mnt/self-check.swap
+      - name: Verify exact head
+        run: test "$(git rev-parse HEAD)" = "d2f036f57116b633e25054a42dd855939a619cd2"
+      - name: Check port ledger
+        if: matrix.part == 'rules'
+        run: |
+          hash=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["client_sha1"])')
+          curl -fsSL --retry 3 "https://piston-data.mojang.com/v1/objects/$hash/client.jar" -o "$RUNNER_TEMP/client.jar"
+          echo "$hash  $RUNNER_TEMP/client.jar" | sha1sum --check
+          python3 tools/port_ledger.py build --jar "$RUNNER_TEMP/client.jar"
+          python3 tools/port_ledger.py check --base "$BASE"
+      - name: Verify named visibility tests
+        if: matrix.part == 'client-lib-tests'
+        shell: bash
+        run: |
+          for name in visibility_matches_reference winding_and_scattered_cavities_match_reference visibility_preserves_every_face_pair section_visibility_counts_only_air_connected_to_a_face; do
+            cargo test --locked -p horizon-client-render --lib "$name" | tee "$RUNNER_TEMP/$name.log"
+            grep -F "::$name ... ok" "$RUNNER_TEMP/$name.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$name.log"
+          done
       - name: Run this part
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
@@ -121,6 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: d2f036f57116b633e25054a42dd855939a619cd2
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -133,3 +157,195 @@ jobs:
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
           python3 tools/pr_ready.py --base "$BASE" --merge "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+  production-proof:
+    name: Paired production CPU mesher benchmark
+    if: github.repository != 'horizon-rust/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_FAST_DEBUG: "0"
+      CARGO_NET_RETRY: "5"
+      CARGO_TERM_COLOR: never
+      HORIZON_NO_AUDIO: "1"
+      HORIZON_LAUNCHER_NO_SELF_UPDATE: "1"
+      BASE: a5d1281dc241eaa00086c34ef60c9ca3f8398a3f
+      HEAD_SHA: d2f036f57116b633e25054a42dd855939a619cd2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d2f036f57116b633e25054a42dd855939a619cd2
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Install Rust and headers
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev
+          rustup default stable
+          rustc -Vv
+          lscpu
+          sudo fallocate -l 12G /mnt/visibility-proof.swap
+          sudo chmod 600 /mnt/visibility-proof.swap
+          sudo mkswap /mnt/visibility-proof.swap > /dev/null
+          sudo swapon /mnt/visibility-proof.swap
+      - name: Compile identical fixture on base and candidate, measure both on the same runner
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/visibility-probe.rs" <<'RS'
+          
+          #[test]
+          fn hosted_visibility_proof_31556() {
+              use std::{hint::black_box, time::Instant};
+          
+              let (_scratch, assets, render, _, biomes) = fixture();
+              let air = air_info();
+              let tables = make_tables(
+                  vec![
+                      air,
+                      Info {
+                          solid: true,
+                          full: true,
+                          model: true,
+                          opaque_cube: true,
+                          face: [1; 6],
+                          ..air
+                      },
+                      air,
+                  ],
+                  true,
+              );
+          
+              let layout = crate::chunk::ColumnLayout::new(0, 48).unwrap();
+              let mut mesher = Mesher {
+                  hidden_states: &[],
+                  part_tables: Default::default(),
+                  model_data: &[],
+                  nether_shading: false,
+                  shader_pack_lighting: false,
+                  separate_ao: false,
+                  shader_pack: false,
+                  looks: false,
+                  assets: &assets,
+                  render: &render,
+                  tables: &tables,
+                  biomes: &biomes,
+                  visibility: FaceVisibility::empty(),
+                  zoom: BiomeZoom::new(0),
+                  blend_radius: 0,
+                  smooth_lighting: false,
+                  cutout_leaves: true,
+                  opaque_ice: false,
+                  translucent_layers: &[],
+                  leaf_culling: LeafCullingMode::Off,
+              };
+              let neighbor = Chunk::with_layout(0, 0, layout);
+              for name in ["sealed", "checkerboard", "half", "open_shell", "tunnel", "random_75"] {
+                  let mut rng = 0xa5a5_31556_u64;
+                  let blocks = std::array::from_fn(|i| {
+                      let (x, y, z) = (i & 15, i >> 8, (i >> 4) & 15);
+                      let edge = [x,y,z].iter().any(|&v| v == 0 || v == 15);
+                      let solid = match name {
+                          "sealed" => edge,
+                          "checkerboard" => (x+y+z)%2 == 0,
+                          "half" => y < 8,
+                          "open_shell" => [x,y,z].iter().all(|&v| (4..=11).contains(&v))
+                              && [x,y,z].iter().any(|&v| v==4 || v==11),
+                          "tunnel" => edge && !(y == 8 && z == 8),
+                          "random_75" => {
+                              rng ^= rng << 13;
+                              rng ^= rng >> 7;
+                              rng ^= rng << 17;
+                              rng % 100 < 75
+                          }
+                          _ => unreachable!(),
+                      };
+                      u32::from(solid)
+                  });
+                  let mut chunk = Chunk::with_layout(0, 0, layout);
+                  chunk.sections[1].blocks = crate::chunk::Section::from_blocks(&blocks);
+                  let section = &chunk.sections[1];
+                  let mut region = [[Some(&neighbor); 3]; 3];
+                  region[1][1] = Some(&chunk);
+                  let mut scratch = MeshScratch::default();
+                  let mut mesh = SectionMesh::default();
+                  let bits = tables.section_visibility(section, &[]);
+                  if name == "sealed" { assert_eq!(bits, 0); }
+                  if name == "tunnel" { assert_eq!(bits, (1 << 28) | (1 << 29) | (1 << 34) | (1 << 35)); }
+                  for _ in 0..48 {
+                      black_box(tables.section_visibility(black_box(section), &[]));
+                      mesh = mesher.mesh_reusing(black_box(&region), 1, mesh, &mut scratch);
+                      assert_eq!(mesh.visibility, bits, "{name}");
+                  }
+                  let count = (mesh.solid.len(), mesh.translucent.len(), mesh.packed.len());
+                  for sample in 0..7 {
+                      let start = Instant::now();
+                      for _ in 0..512 {
+                          black_box(tables.section_visibility(black_box(section), &[]));
+                      }
+                      let visibility_ns = start.elapsed().as_nanos() / 512;
+                      let start = Instant::now();
+                      for _ in 0..32 {
+                          mesh = mesher.mesh_reusing(black_box(&region), 1, mesh, &mut scratch);
+                          black_box(&mesh);
+                      }
+                      let mesh_ns = start.elapsed().as_nanos() / 32;
+                      assert_eq!(mesh.visibility, bits);
+                      assert_eq!((mesh.solid.len(), mesh.translucent.len(), mesh.packed.len()), count);
+                      eprintln!("VISPROOF {name} {sample} {bits:09x} {} {} {} {visibility_ns} {mesh_ns}", count.0, count.1, count.2);
+                  }
+              }
+          }
+          RS
+          source_file=crates/horizon-client-render/src/mesher/source_tests.rs
+          for side in A B; do
+            if [ "$side" = A ]; then sha="$BASE"; else sha="$HEAD_SHA"; fi
+            git checkout --detach "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            echo "Building $side at $sha"
+            cat "$RUNNER_TEMP/visibility-probe.rs" >> "$source_file"
+            cargo test --locked --profile fast -p horizon-client-render --lib --no-run --message-format=json > "$RUNNER_TEMP/$side.json"
+            exe=$(python3 -c 'import json,sys; print(next(v["executable"] for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-artifact" and v.get("executable") and v.get("target",{}).get("name")=="horizon_client_render"))' "$RUNNER_TEMP/$side.json")
+            cp "$exe" "$RUNNER_TEMP/probe-$side"
+            git restore -- "$source_file"
+          done
+          for run in A1 B1 B2 A2; do
+            "$RUNNER_TEMP/probe-${run:0:1}" hosted_visibility_proof_31556 --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/$run.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$run.log"
+          done
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          
+          import pathlib,statistics,os
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          samples={}
+          masks={}
+          for order in ("A1","B1","B2","A2"):
+              for line in (root/(order+".log")).read_text().splitlines():
+                  if not line.startswith("VISPROOF "): continue
+                  _,name,idx,bits,solid,translucent,packed,vis,mesh=line.split()
+                  samples.setdefault((order[0],name),[]).append((int(vis),int(mesh)))
+                  masks.setdefault(name,set()).add((bits,solid,translucent,packed))
+          names=sorted(masks)
+          assert names==["checkerboard","half","open_shell","random_75","sealed","tunnel"],names
+          for name in names:
+              assert len(masks[name])==1,(name,masks[name])
+              assert len(samples["A",name])==14 and len(samples["B",name])==14,(name,samples)
+              a,b=samples["A",name],samples["B",name]
+              av,am=(statistics.median(row[i] for row in a) for i in (0,1))
+              bv,bm=(statistics.median(row[i] for row in b) for i in (0,1))
+              print(f"{name}: mask/geometry={next(iter(masks[name]))} section ns {av:.0f} -> {bv:.0f} ({100*(bv/av-1):+.2f}%) whole mesh ns {am:.0f} -> {bm:.0f} ({100*(bm/am-1):+.2f}%)")
+              if name in ("sealed","checkerboard"):
+                  assert bv < av*0.95, (name, av, bv)
+          print("All 84 paired samples per revision agree on exact face masks and geometry counts.")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() }}
+        with:
+          name: paired-visibility-cpu
+          path: |
+            ${{ runner.temp }}/A1.log
+            ${{ runner.temp }}/B1.log
+            ${{ runner.temp }}/B2.log
+            ${{ runner.temp }}/A2.log
