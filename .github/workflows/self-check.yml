@@ -5,6 +5,8 @@ name: self-check
 # repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
 # crates in the fork's Actions cache (docs/ci-runners.md#forks).
 on:
+  push:
+    branches: ['ci/32832-final-1eeaee01']
   workflow_dispatch:
     inputs:
       upstream:
@@ -31,15 +33,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 1eeaee0158db7ef8d620f8fbc9032674d84b3fb5
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - name: Verify formatting before resource-intensive jobs
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh
+          rustup default stable
+          rustfmt --edition 2024 --check crates/horizon-mod-package/src/selection/context.rs
       # Every job checks against this one commit, however far the main repository moves meanwhile.
       - name: Which parts does this branch need?
         id: parts
         run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" main
-          base=$(git rev-parse FETCH_HEAD)
+          test "$(git rev-parse HEAD)" = "1eeaee0158db7ef8d620f8fbc9032674d84b3fb5"
+          base=44fc39cba674831c5d928dfb1932f1a5746ac4ef
           parts=$(python3 tools/pr_ready.py --base "$base" --list-parts)
           printf 'base=%s\nparts=%s\n' "$base" "$parts" | tee -a "$GITHUB_OUTPUT"
   part:
@@ -65,6 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 1eeaee0158db7ef8d620f8fbc9032674d84b3fb5
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -101,6 +113,16 @@ jobs:
           sudo chmod 600 /mnt/self-check.swap
           sudo mkswap /mnt/self-check.swap > /dev/null
           sudo swapon /mnt/self-check.swap
+      - name: Verify exact head
+        run: test "$(git rev-parse HEAD)" = "1eeaee0158db7ef8d620f8fbc9032674d84b3fb5"
+      - name: Check port ledger
+        if: matrix.part == 'rules'
+        run: |
+          hash=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["client_sha1"])')
+          curl -fsSL --retry 3 "https://piston-data.mojang.com/v1/objects/$hash/client.jar" -o "$RUNNER_TEMP/client.jar"
+          echo "$hash  $RUNNER_TEMP/client.jar" | sha1sum --check
+          python3 tools/port_ledger.py build --jar "$RUNNER_TEMP/client.jar"
+          python3 tools/port_ledger.py check --base "$BASE"
       - name: Run this part
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
@@ -121,6 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 1eeaee0158db7ef8d620f8fbc9032674d84b3fb5
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -133,3 +156,4 @@ jobs:
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
           python3 tools/pr_ready.py --base "$BASE" --merge "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+
