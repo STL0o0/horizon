@@ -898,11 +898,10 @@ fn sparse_revised_snapshots_match_full_map_and_reopen_from_disk() {
         names.insert((7, 64, -1), string("orphan name"));
         let chunk = Arc::new(chunk);
         let compare = |source: &Arc<Chunk>, store: &BlockEntities| {
-            let expected = super::block_entities::snapshot([source], store, &names, |p| {
-                store.revision(p)
-            })
-            .pop()
-            .unwrap();
+            let expected =
+                super::block_entities::snapshot([source], store, &names, |p| store.revision(p))
+                    .pop()
+                    .unwrap();
             let actual = chunks_with_revised_block_entities([source], store, &names)
                 .pop()
                 .unwrap();

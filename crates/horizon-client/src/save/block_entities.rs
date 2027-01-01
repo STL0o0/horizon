@@ -39,7 +39,12 @@ pub fn chunks_with_revised_block_entities<'a, N: std::hash::BuildHasher>(
             _ => {}
         }
     }
-    snapshot(std::iter::once(chunk).chain(chunks), entities, names, revision)
+    snapshot(
+        std::iter::once(chunk).chain(chunks),
+        entities,
+        names,
+        revision,
+    )
 }
 fn snapshot_one<'a, N: std::hash::BuildHasher>(
     chunk: &Chunk,
