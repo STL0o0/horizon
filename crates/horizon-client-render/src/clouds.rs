@@ -775,7 +775,12 @@ impl Mesh {
         }
 
         let mask_bits = &mask.bits;
-        let (cell_x, cell_z) = (key.cell_x, key.cell_z);
+        // Inside the layer the key already follows the camera's cell. Walk that cell's
+        // rings, but keep the packed positions relative to the snapped mesh origin.
+        let (cell_x, cell_z) = (
+            key.cell_x + i64::from(key.sub_x),
+            key.cell_z + i64::from(key.sub_z),
+        );
         let vert_mask = u8::from(key.bottom) | (u8::from(key.top) << 1);
         let (sub_x, sub_z) = (key.sub_x, key.sub_z);
         let walls = key.wall_cells();
@@ -811,8 +816,14 @@ impl Mesh {
                         if bits == 0 {
                             continue;
                         }
-                        let rel = [dx - sub_x, dz - sub_z];
-                        emit_fancy_cell(out, vert_mask, bits, rel, walls, (dx as i16, dz as i16));
+                        emit_fancy_cell(
+                            out,
+                            vert_mask,
+                            bits,
+                            [dx, dz],
+                            walls,
+                            ((dx + sub_x) as i16, (dz + sub_z) as i16),
+                        );
                     }
                 });
             }
@@ -861,8 +872,14 @@ impl Mesh {
                         if bits == 0 {
                             continue;
                         }
-                        let rel = [dx - sub_x, dz - sub_z];
-                        emit_fancy_cell(out, vert_mask, bits, rel, walls, (dx as i16, dz as i16));
+                        emit_fancy_cell(
+                            out,
+                            vert_mask,
+                            bits,
+                            [dx, dz],
+                            walls,
+                            ((dx + sub_x) as i16, (dz + sub_z) as i16),
+                        );
                     }
                 });
             }
