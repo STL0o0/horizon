@@ -709,7 +709,9 @@ impl Launcher {
             _ if self.proxy_input.text().trim().is_empty()
                 && horizon_launcher::proxy::using_windows_proxy() =>
             {
-                div().child(tr("Using the Windows proxy setting.")).into_any_element()
+                div()
+                    .child(tr("Using the Windows proxy setting."))
+                    .into_any_element()
             }
             _ => div()
                 .child(tr(

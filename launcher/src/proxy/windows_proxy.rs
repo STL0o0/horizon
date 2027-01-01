@@ -4,7 +4,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 const SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 const REFRESH: Duration = Duration::from_secs(1);
@@ -55,7 +55,9 @@ impl ManualProxy {
             return None;
         }
         let server = key.get_value::<String, _>("ProxyServer").ok()?;
-        let bypass = key.get_value::<String, _>("ProxyOverride").unwrap_or_default();
+        let bypass = key
+            .get_value::<String, _>("ProxyOverride")
+            .unwrap_or_default();
         Self::parse(&server, &bypass)
     }
 
@@ -70,8 +72,15 @@ impl ManualProxy {
 
     fn for_url(&self, url: &str) -> Option<String> {
         let url = reqwest::Url::parse(url).ok()?;
-        let host = url.host_str()?.trim_matches(['[', ']']).trim_end_matches('.');
-        if self.bypass.iter().any(|entry| matches_override(entry, host, &url)) {
+        let host = url
+            .host_str()?
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.');
+        if self
+            .bypass
+            .iter()
+            .any(|entry| matches_override(entry, host, &url))
+        {
             return None;
         }
         self.scheme(url.scheme()).map(str::to_owned)
@@ -92,7 +101,9 @@ impl ManualProxy {
             if pattern == "<local>" {
                 return None;
             }
-            let pattern = pattern.split_once("://").map_or(pattern.as_str(), |(_, host)| host);
+            let pattern = pattern
+                .split_once("://")
+                .map_or(pattern.as_str(), |(_, host)| host);
             let (pattern, _) = host_port(pattern);
             if pattern == "*" {
                 entries.push("*".to_owned());
@@ -109,7 +120,10 @@ impl ManualProxy {
                 entries.push(pattern.to_owned());
             }
         }
-        if let Some(existing) = std::env::var("NO_PROXY").ok().filter(|v| !v.trim().is_empty()) {
+        if let Some(existing) = std::env::var("NO_PROXY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
             entries.push(existing);
         }
         Some(entries.join(","))
@@ -261,9 +275,21 @@ mod tests {
             "*.example.com;127.*;<local>;api.test:8444;foo*bar.test",
         )
         .unwrap();
-        assert_eq!(proxy.for_url("http://outside.test/").as_deref(), Some("http://first:8080"));
-        assert_eq!(proxy.for_url("https://outside.test/").as_deref(), Some("http://second:8443"));
-        for direct in ["https://A.Example.Com/", "http://intranet/", "http://127.3.4.5/", "https://api.test:8444/", "https://fooxbar.test/"] {
+        assert_eq!(
+            proxy.for_url("http://outside.test/").as_deref(),
+            Some("http://first:8080")
+        );
+        assert_eq!(
+            proxy.for_url("https://outside.test/").as_deref(),
+            Some("http://second:8443")
+        );
+        for direct in [
+            "https://A.Example.Com/",
+            "http://intranet/",
+            "http://127.3.4.5/",
+            "https://api.test:8444/",
+            "https://fooxbar.test/",
+        ] {
             assert_eq!(proxy.for_url(direct), None, "{direct}");
         }
         assert!(proxy.for_url("https://api.test:8445/").is_some());
