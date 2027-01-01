@@ -381,6 +381,7 @@ mod tests {
         assert_eq!(adaptive.census(), (0, 0));
 
         adaptive.warm(&body, 256, true);
+        assert_eq!(adaptive.census(), (1, expected.len()));
         let shared = adaptive.contents(&body, 256, true).unwrap();
         assert_eq!(&*shared, &*expected);
         assert_eq!(adaptive.census(), (1, expected.len()));
