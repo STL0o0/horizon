@@ -479,7 +479,12 @@ mod tests {
         for (cx, cz) in [(0, 0), (-3, -5)] {
             let columns: Vec<_> = (-1..=1)
                 .flat_map(|dx| (-1..=1).map(move |dz| (cx + dx, cz + dz)))
-                .map(|(x, z)| ((x, z), std::sync::Arc::new(crate::chunk::Chunk::empty(x, z))))
+                .map(|(x, z)| {
+                    (
+                        (x, z),
+                        std::sync::Arc::new(crate::chunk::Chunk::empty(x, z)),
+                    )
+                })
                 .collect();
             for mask in 0..512u16 {
                 let mut world = World::new(BlockStateId(0), 0);
