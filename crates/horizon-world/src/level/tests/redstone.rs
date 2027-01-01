@@ -2128,7 +2128,7 @@ fn hooked_wire_signals_match_live_connections_and_ordered_callbacks() {
         dot,
         shulker,
     ];
-    let mut seed = 0x31564_26_4_1_u64;
+    let mut seed = 0x0003_1564_2641_u64;
     let mut pick = |n: usize| {
         seed ^= seed << 13;
         seed ^= seed >> 7;
