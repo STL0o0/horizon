@@ -309,8 +309,13 @@ page `servers.json` (the list), `servers/<name>/` (the servers created there) an
   sign-in, and the jars a modpack import fetches. It is kept as `proxy` in `settings.json`, and
   `horizon-launcher settings proxy http://127.0.0.1:7890` sets it too ("default" removes it).
   Without one, `HTTPS_PROXY` and `HTTP_PROXY` are used when the launcher is started with them, and
-  `NO_PROXY` names the hosts to reach directly, a modpack import's jars included. A server on this
-  computer never goes through it.
+  `NO_PROXY` names the hosts to reach directly, a modpack import's jars included. On Windows, if
+  neither the launcher nor the environment sets a proxy, the launcher's downloads also use Windows'
+  enabled manual proxy, including its per-scheme addresses and bypass list (not automatic proxy
+  scripts). Changes are picked up without restarting. Native-build Cargo inherits the manual proxy
+  when its bypass list can safely be expressed in curl's `NO_PROXY` syntax; otherwise its route is
+  left unchanged rather than bypassing the Windows exclusions. A server on this computer never
+  goes through it.
 - **Links**: the Discord invite, the Open Collective page and the website come from `launcher/links.json` on main
   (`{"discord": "...", "sponsor": "...", "website": "..."}`), so they change without a launcher release. Offline,
   the launcher uses the same values built in; an empty address hides its button. An optional `"min_launcher":

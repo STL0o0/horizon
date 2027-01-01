@@ -21,6 +21,9 @@ use rustls::RootCertStore;
 use std::io::BufReader;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(windows)]
+mod windows_proxy;
+
 pub type ProxyState = Option<(Option<String>, Option<String>)>;
 
 /// The launcher's setting, as `announce` last read it, or None before it has: a request shouldn't
@@ -32,11 +35,13 @@ static SHARED_TLS_CONFIG: Mutex<Option<Arc<rustls::ClientConfig>>> = Mutex::new(
 /// The proxy address to reach `url` through: the launcher's setting, else the environment's, unless
 /// `url` is a local address or `NO_PROXY` names its host.
 pub fn spec_for(url: &str) -> Option<String> {
-    let scheme = horizon_port_pack::net::scheme_of(url)?;
+    horizon_port_pack::net::scheme_of(url)?;
     if horizon_port_pack::net::direct(url) {
         return None;
     }
-    setting().or_else(|| horizon_port_pack::net::env_for(scheme))
+    // Initialize the shared route (including the platform resolver) if no setting has been read.
+    let _ = setting();
+    horizon_port_pack::net::spec_for(url)
 }
 
 /// The proxy to reach `url` through: `spec_for`'s address, read as one.
@@ -166,6 +171,8 @@ fn publish(set: &MutexGuard<'static, ProxyState>) {
         horizon_port_pack::net::set_tls_config(Some(config));
     }
     horizon_port_pack::net::set_proxy(proxy);
+    #[cfg(windows)]
+    horizon_port_pack::net::set_proxy_fallback(windows_proxy::for_url);
 }
 
 pub fn tls_config(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
@@ -244,6 +251,25 @@ pub fn agent(mut builder: ureq::AgentBuilder, url: &str) -> ureq::AgentBuilder {
 /// horizon-mixins. None without one: they read the environment's then, as the launcher does.
 pub fn for_programs() -> Option<String> {
     setting().map(crate::downloads::proxy_address)
+}
+
+/// Give external programs the platform fallback only when there is no explicit proxy.
+/// Windows overrides that curl cannot express safely leave the child's route unchanged.
+pub fn system_proxy_for_programs(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    if setting().is_none() {
+        windows_proxy::inherit(command);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// Whether the Windows manual setting, rather than the launcher field or environment, is active.
+pub fn using_windows_proxy() -> bool {
+    #[cfg(windows)]
+    return setting().is_none() && windows_proxy::available();
+    #[cfg(not(windows))]
+    false
 }
 
 /// Why `spec` can't be used as a proxy, or None when it can (empty means none).

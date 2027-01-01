@@ -411,7 +411,9 @@ impl Toolchain {
     /// opens no console window: cargo is a console program, and the launcher has none to share, so
     /// each build showed an empty one for as long as it ran (#4770).
     pub fn command(&self, program: &Path) -> Command {
-        self.command_through(program, crate::proxy::for_programs())
+        let mut command = self.command_through(program, crate::proxy::for_programs());
+        crate::proxy::system_proxy_for_programs(&mut command);
+        command
     }
 
     /// [`Toolchain::command`], its downloads going through `proxy`, the launcher's setting: Cargo

@@ -13,11 +13,19 @@
 //! change when they need it.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use ureq::rustls;
 
 /// What the launcher set, when it did.
 static PROXY: Mutex<Option<String>> = Mutex::new(None);
+
+/// A platform proxy supplied by the launcher as a last resort, after its setting and the
+/// environment. It decides the route for the URL, including that platform's own exclusions.
+static PROXY_FALLBACK: OnceLock<fn(&str) -> Option<String>> = OnceLock::new();
+
+pub fn set_proxy_fallback(resolve: fn(&str) -> Option<String>) {
+    let _ = PROXY_FALLBACK.set(resolve);
+}
 
 /// Agents kept for reuse, named by the part that asked and the proxy they use: a fresh `Agent`
 /// starts a new connection pool, so building one per request costs a handshake per file.
@@ -51,9 +59,10 @@ pub fn spec_for(url: &str) -> Option<String> {
     if direct(url) {
         return None;
     }
-    lock(&PROXY)
-        .clone()
+    let setting = lock(&PROXY).clone();
+    setting
         .or_else(|| env_for(scheme_of(url).unwrap_or("https")))
+        .or_else(|| PROXY_FALLBACK.get().and_then(|resolve| resolve(url)))
 }
 
 /// An agent for downloading `url`: through the proxy when one is set, unless `url` is a host that
