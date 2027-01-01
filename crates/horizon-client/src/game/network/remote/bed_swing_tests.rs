@@ -69,9 +69,9 @@ fn bed_cases(registry: &BlockRegistry, b: &Behaviours, expect_predicted_bed_swin
             .resolve(&BlockState {
                 name: "minecraft:red_bed".into(),
                 properties: [("facing", "east"), ("occupied", "false"), ("part", part)]
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect(),
             })
             .unwrap()
     };
