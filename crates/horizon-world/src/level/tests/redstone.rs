@@ -2041,6 +2041,9 @@ impl crate::level::signal_access::SignalAccess for WireHookLevel<'_> {
         self.mode & 1 != 0
     }
     fn adjust_signal_source(&self, state: BlockStateId, vanilla: bool) -> bool {
+        if !self.has_signal_source_hook() {
+            return vanilla;
+        }
         let result = self.answer(vanilla, 5);
         self.ask(WireAsk::Source(state, vanilla, result));
         result
@@ -2067,6 +2070,9 @@ impl crate::level::signal_access::SignalAccess for WireHookLevel<'_> {
         direction: Option<Direction>,
         vanilla: bool,
     ) -> bool {
+        if !self.has_redstone_wire_connection_hook() {
+            return vanilla;
+        }
         let result = self.answer(vanilla, 7);
         self.ask(WireAsk::Connection(pos, state, direction, vanilla, result));
         result
@@ -2162,8 +2168,14 @@ fn hooked_wire_signals_match_live_connections_and_ordered_callbacks() {
                 outputs[usize::from(expected)] += 1;
                 for event in reference.trace.borrow().iter() {
                     seen[match event {
-                        WireAsk::Source(..) => 0,
-                        WireAsk::Connection(..) => 1,
+                        WireAsk::Source(..) => {
+                            assert_ne!(mode & 1, 0);
+                            0
+                        }
+                        WireAsk::Connection(..) => {
+                            assert_ne!(mode & 2, 0);
+                            1
+                        }
                         WireAsk::Shulker(..) => 2,
                     }] += 1;
                 }
