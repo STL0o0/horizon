@@ -5,6 +5,8 @@ name: self-check
 # repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
 # crates in the fork's Actions cache (docs/ci-runners.md#forks).
 on:
+  push:
+    branches: ['ci/31557-f10e2198']
   workflow_dispatch:
     inputs:
       upstream:
@@ -31,15 +33,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: f10e2198dcd9db477c873a7aa478ad7bbc376efc
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - name: Verify formatting before starting resource-intensive jobs
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh
+          rustup default stable
+          rustfmt --edition 2024 --check crates/horizon-client/src/save/block_entities.rs crates/horizon-client/src/save/block_entity_cache_tests.rs
       # Every job checks against this one commit, however far the main repository moves meanwhile.
       - name: Which parts does this branch need?
         id: parts
         run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" main
-          base=$(git rev-parse FETCH_HEAD)
+          test "$(git rev-parse HEAD)" = "f10e2198dcd9db477c873a7aa478ad7bbc376efc"
+          base=4d9decd76bfd7dc1b160588d441fb77301877cf0
           parts=$(python3 tools/pr_ready.py --base "$base" --list-parts)
           printf 'base=%s\nparts=%s\n' "$base" "$parts" | tee -a "$GITHUB_OUTPUT"
   part:
@@ -65,6 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: f10e2198dcd9db477c873a7aa478ad7bbc376efc
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -101,6 +113,25 @@ jobs:
           sudo chmod 600 /mnt/self-check.swap
           sudo mkswap /mnt/self-check.swap > /dev/null
           sudo swapon /mnt/self-check.swap
+      - name: Verify exact head
+        run: test "$(git rev-parse HEAD)" = "f10e2198dcd9db477c873a7aa478ad7bbc376efc"
+      - name: Check port ledger
+        if: matrix.part == 'rules'
+        run: |
+          hash=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["client_sha1"])')
+          curl -fsSL --retry 3 "https://piston-data.mojang.com/v1/objects/$hash/client.jar" -o "$RUNNER_TEMP/client.jar"
+          echo "$hash  $RUNNER_TEMP/client.jar" | sha1sum --check
+          python3 tools/port_ledger.py build --jar "$RUNNER_TEMP/client.jar"
+          python3 tools/port_ledger.py check --base "$BASE"
+      - name: Execute selected production save regressions
+        if: matrix.part == 'client-lib-tests'
+        shell: bash
+        run: |
+          for name in sparse_revised_snapshots_match_full_map_and_reopen_from_disk save_batch_preserves_order_coordinates_and_ownership cached_saves_write_byte_identical_region_files repeated_saves_hit_and_write_the_same_nbt a_save_dir_fills_on_save_not_on_load eager_save_edits_reach_disk_during_ticks_and_again_after_cooldown; do
+            cargo test --locked -p horizon-client-lib --lib "$name" | tee "$RUNNER_TEMP/$name.log"
+            grep -F "::$name ... ok" "$RUNNER_TEMP/$name.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$name.log"
+          done
       - name: Run this part
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
@@ -121,6 +152,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: f10e2198dcd9db477c873a7aa478ad7bbc376efc
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -133,3 +165,182 @@ jobs:
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
           python3 tools/pr_ready.py --base "$BASE" --merge "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+  production-proof:
+    name: Paired production sparse snapshot and SaveDir roundtrip
+    if: github.repository != 'horizon-rust/horizon'
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_FAST_DEBUG: "0"
+      CARGO_NET_RETRY: "5"
+      CARGO_TERM_COLOR: never
+      HORIZON_NO_AUDIO: "1"
+      HORIZON_LAUNCHER_NO_SELF_UPDATE: "1"
+      BASE: 4d9decd76bfd7dc1b160588d441fb77301877cf0
+      HEAD_SHA: f10e2198dcd9db477c873a7aa478ad7bbc376efc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f10e2198dcd9db477c873a7aa478ad7bbc376efc
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Install Rust and headers
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev
+          rustup default stable
+          rustc -Vv
+          lscpu
+          df -h
+          sudo fallocate -l 12G /mnt/save-proof.swap
+          sudo chmod 600 /mnt/save-proof.swap
+          sudo mkswap /mnt/save-proof.swap > /dev/null
+          sudo swapon /mnt/save-proof.swap
+      - name: Compile identical fixture on base and candidate, measure both on the same runner
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/save-probe.rs" <<'RS'
+          
+          #[test]
+          fn paired_real_sparse_save_snapshots_31557() {
+              use sha2::{Digest, Sha256};
+              use std::{hint::black_box, time::Instant};
+          
+              let registry: &'static BlockRegistry = Box::leak(Box::new(test_registry(&NAMES, false)));
+              let biomes = test_biomes(&["plains"]);
+              for local in 0..=2 {
+                  for unrelated in [0, 1000, 10_000] {
+                      let mut store = BlockEntities::default();
+                      let mut names = HashMap::new();
+                      let mut chunk = Chunk::empty(0, 0);
+                      chunk.lit = true;
+                      for i in 0..local {
+                          let pos = (i + 1, 64, 2);
+                          chunk.set(pos.0, pos.1, pos.2, 2);
+                          store.insert(pos, BlockEntity::Chest(vec![Some(stack(i as usize)); 27]));
+                          names.insert(pos, string(&format!("Chest {i}")));
+                      }
+                      names.insert((7,64,2), string("orphan name"));
+                      for i in 0..unrelated {
+                          let pos = (16 * (1+i/64) + i%16, 64 + (i%64)/16, 3);
+                          store.insert(pos, BlockEntity::Chest(vec![None;27]));
+                      }
+                      assert_eq!(store.len(), (local+unrelated) as usize);
+                      let chunk = Arc::new(chunk);
+                      let expected = super::block_entities::snapshot([&chunk], &store, &names, |p| {
+                          store.revision(p)
+                      }).pop().unwrap();
+                      let make = || chunks_with_revised_block_entities(black_box([&chunk]),black_box(&store),black_box(&names));
+                      let got=make().pop().unwrap();
+                      assert_eq!(got.block_entities.len(),local as usize);
+                      assert_eq!(got.block_names,expected.block_names);
+                      for (i,((pos,_),(want,_))) in got.block_entities.iter().zip(&expected.block_entities).enumerate() {
+                          assert_eq!(pos,want);
+                          assert_eq!(got.block_entity_revision(i),expected.block_entity_revision(i));
+                      }
+                      let encode=|c:&Chunk| encode_with(c,registry,&biomes,None,LevelShape::OVERWORLD);
+                      let expected_root=encode(&expected);
+                      let expected_bytes=nbt::write_named(&expected_root,Limits::saved()).unwrap();
+                      let actual_bytes=nbt::write_named(&encode(&got),Limits::saved()).unwrap();
+                      assert_eq!(actual_bytes,expected_bytes);
+                      let digest=format!("{:x}",Sha256::digest(&expected_bytes));
+                      for _ in 0..32 {
+                          black_box(make());
+                      }
+                      for sample in 0..7 {
+                          let start=Instant::now();
+                          let mut count=0;
+                          for _ in 0..256 {
+                              let saved=black_box(make());
+                              count+=saved[0].block_entities.len();
+                              black_box(&saved);
+                          }
+                          let snapshot_ns=start.elapsed().as_nanos() as f64/256.0;
+                          assert_eq!(count,256*local as usize);
+                          let dir=tempfile::tempdir().unwrap();
+                          let save=SaveDir::new(dir.path().to_owned(),LevelShape::OVERWORLD);
+                          let start=Instant::now();
+                          let saved: Vec<_>=make().into_iter().map(Arc::new).collect();
+                          save.save_later(&saved,registry,&biomes).unwrap();
+                          save.flush().unwrap();
+                          let disk_ns=start.elapsed().as_nanos();
+                          drop(save);
+                          let reopened=SaveDir::new(dir.path().to_owned(),LevelShape::OVERWORLD);
+                          let raw=reopened.try_read_record("region",0,0).unwrap().unwrap();
+                          assert_eq!(raw.tag.get("block_entities"),expected_root.tag.get("block_entities"));
+                          let loaded=reopened.load(0,0,registry,&biomes).unwrap();
+                          assert_eq!(loaded.block_entities.len(),local as usize);
+                          for (pos,e) in &loaded.block_entities {
+                              assert_eq!(e.slots()[0].as_ref().unwrap().item,stack((pos.0-1) as usize).item);
+                          }
+                          eprintln!("SAVEPROOF L{local}_F{unrelated} {sample} {count} {digest} {snapshot_ns:.3} {disk_ns}");
+                      }
+                  }
+              }
+          }
+          RS
+          source_file=crates/horizon-client/src/save/block_entity_cache_tests.rs
+          for side in A B; do
+            if [ "$side" = A ]; then sha="$BASE"; else sha="$HEAD_SHA"; fi
+            git checkout --detach "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            echo "Building $side at $sha"
+            cat "$RUNNER_TEMP/save-probe.rs" >> "$source_file"
+            if ! cargo test --locked --profile fast -p horizon-client-lib --lib --no-run --message-format=json > "$RUNNER_TEMP/$side.json"; then
+              python3 -c 'import json,sys; [print(m.get("rendered") or m.get("message")) for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-message" and (m:=v.get("message",{})).get("level")=="error"]' "$RUNNER_TEMP/$side.json"
+              exit 1
+            fi
+            exe=$(python3 -c 'import json,sys; print(next(v["executable"] for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-artifact" and v.get("executable") and v.get("target",{}).get("name")=="horizon_client_lib"))' "$RUNNER_TEMP/$side.json")
+            cp "$exe" "$RUNNER_TEMP/probe-$side"
+            git restore -- "$source_file"
+          done
+          for run in A1 B1 B2 A2; do
+            "$RUNNER_TEMP/probe-${run:0:1}" paired_real_sparse_save_snapshots_31557 --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/$run.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$run.log"
+          done
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          
+          import pathlib,statistics,os,re
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          cases=[f"L{local}_F{far}" for local in range(3) for far in (0,1000,10000)]
+          samples={}
+          outcomes={}
+          pat=re.compile(r"SAVEPROOF (L\d_F\d+) ([0-6]) (\d+) ([0-9a-f]{64}) ([0-9.]+) (\d+)$")
+          for run in ("A1","B1","B2","A2"):
+              content=(root/(run+".log")).read_text()
+              assert "test result: ok. 1 passed; 0 failed;" in content,run
+              rows=[]
+              for line in content.splitlines():
+                  m=pat.search(line)
+                  if not m: continue
+                  name,idx,count,digest,snapshot,disk=m.groups()
+                  rows.append((name,int(idx)))
+                  samples.setdefault((run[0],name),[]).append((float(snapshot),int(disk)))
+                  outcomes.setdefault(name,set()).add((count,digest))
+              assert rows==[(name,i) for name in cases for i in range(7)],(run,rows)
+          gains={}
+          for name in cases:
+              assert len(outcomes[name])==1,(name,outcomes[name])
+              assert len(samples["A",name])==len(samples["B",name])==14
+              a,b=samples["A",name],samples["B",name]
+              av,ad=(statistics.median(row[i] for row in a) for i in (0,1))
+              bv,bd=(statistics.median(row[i] for row in b) for i in (0,1))
+              gains[name]=bv/av
+              print(f"{name}: count/hash={next(iter(outcomes[name]))}; snapshot ns/op {av:.3f} -> {bv:.3f} ({100*(bv/av-1):+.2f}%); snapshot+queued-save+flush ms {ad/1e6:.3f} -> {bd/1e6:.3f} ({100*(bd/ad-1):+.2f}%)")
+          assert gains["L0_F10000"]<.9 and gains["L1_F10000"]<.9,gains
+          print("PASS: all 252 samples and on-disk write/flush/reopen/loaded inventory assertions, exact NBT hashes, and both sparse snapshot speed gates.")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() }}
+        with:
+          name: paired-sparse-save
+          path: |
+            ${{ runner.temp }}/A1.log
+            ${{ runner.temp }}/B1.log
+            ${{ runner.temp }}/B2.log
+            ${{ runner.temp }}/A2.log
