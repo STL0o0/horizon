@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 41f0e3df60eb8bd44460a219da99895a6dbaacfd
+          ref: 54e5626e774dab23592ddffb2245a7f917deadce
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -45,7 +45,7 @@ jobs:
               use super::*;
               use winreg::{RegKey, enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE}, RegValue};
               const KEY:&str=r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-              struct Restore { key: RegKey, values: Vec<(&'static str, Option<RegValue>)> }
+              struct Restore { key: RegKey, values: Vec<(&'static str, Option<RegValue<'static>>)> }
               impl Restore {
                   fn new()->Self {
                       let key=RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(KEY,KEY_READ|KEY_WRITE).unwrap();
@@ -79,7 +79,7 @@ jobs:
               use std::{io::{Read,Write},net::TcpListener,process::Command,time::Duration};
               use winreg::{RegKey, enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE}, RegValue};
               const KEY:&str=r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-              struct Restore { key: RegKey, values: Vec<(&'static str, Option<RegValue>)> }
+              struct Restore { key: RegKey, values: Vec<(&'static str, Option<RegValue<'static>>)> }
               impl Restore {
                   fn new()->Self {
                       let key=RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(KEY,KEY_READ|KEY_WRITE).unwrap();
@@ -188,7 +188,7 @@ jobs:
           
           '@
           foreach ($side in @('base','head')) {
-            if ($side -eq 'base') { $sha = '44fc39cba674831c5d928dfb1932f1a5746ac4ef'; $probe = $baseProbe; $test = 'hosted_windows_proxy_before_32890' } else { $sha = '41f0e3df60eb8bd44460a219da99895a6dbaacfd'; $probe = $headProbe; $test = 'hosted_windows_proxy_after_32890' }
+            if ($side -eq 'base') { $sha = '44fc39cba674831c5d928dfb1932f1a5746ac4ef'; $probe = $baseProbe; $test = 'hosted_windows_proxy_before_32890' } else { $sha = '54e5626e774dab23592ddffb2245a7f917deadce'; $probe = $headProbe; $test = 'hosted_windows_proxy_after_32890' }
             git reset --hard $sha
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if ((git rev-parse HEAD) -ne $sha) { throw 'wrong checkout' }
