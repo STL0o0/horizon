@@ -1,135 +1,261 @@
-name: self-check
-# tools/pr_ready.py on a fork's free GitHub runners, one runner per part (pr_ready's PARTS), for contributors whose
-# machine is small or busy: `gh workflow run self-check.yml --repo <you>/horizon --ref <branch>`. The result job prints
-# the block to paste into the pull request, as one local run would. Started by hand and in forks only: this
-# repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
-# crates in the fork's Actions cache (docs/ci-runners.md#forks).
+name: actual-fishing-rod-model-proof
 on:
-  workflow_dispatch:
-    inputs:
-      upstream:
-        description: The repository the pull request goes to
-        default: horizon-rust/horizon
+  push:
+    branches: ['ci/32191-actual-model-45afdec1']
 permissions:
   contents: read
-concurrency:
-  group: self-check-${{ github.ref }}
-  cancel-in-progress: true
-env:
-  UPSTREAM: ${{ inputs.upstream || 'horizon-rust/horizon' }}
-  HORIZON_TELEMETRY_URL: "off"
-  # A backend Linux lacks: GPU tests return early, as in `checks`. The result job's block says so.
-  WGPU_BACKEND: dx12
 jobs:
-  plan:
-    if: github.repository != 'horizon-rust/horizon'
+  actual-models:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      parts: ${{ steps.parts.outputs.parts }}
-      base: ${{ steps.parts.outputs.base }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      # Every job checks against this one commit, however far the main repository moves meanwhile.
-      - name: Which parts does this branch need?
-        id: parts
-        run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" main
-          base=$(git rev-parse FETCH_HEAD)
-          parts=$(python3 tools/pr_ready.py --base "$base" --list-parts)
-          printf 'base=%s\nparts=%s\n' "$base" "$parts" | tee -a "$GITHUB_OUTPUT"
-  part:
-    name: ${{ matrix.part }}
-    needs: plan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ${{ fromJSON(needs.plan.outputs.parts) }}
+    timeout-minutes: 95
     env:
-      BASE: ${{ needs.plan.outputs.base }}
-      PART: ${{ matrix.part }}
-      # Nothing is built twice here, so incremental state and debug info only cost time, memory and disk.
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_NET_RETRY: "5"
-      # The launcher's tests read cargo's own output.
       CARGO_TERM_COLOR: never
       HORIZON_NO_AUDIO: "1"
-      HORIZON_LAUNCHER_NO_SELF_UPDATE: "1"
+      HORIZON_TELEMETRY_URL: "off"
+      HORIZON_NO_SCCACHE: "1"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 45afdec13b3430c076bccf8a341995f025f435f8
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
-          python-version: '3.12'
-      - name: Install Rust and the headers the game and the launcher link against
+          distribution: temurin
+          java-version: '25'
+      - name: Rust, software Vulkan, swap
         env:
           HOSTED: "true"
-          HORIZON_NO_SCCACHE: "1"
         run: |
-          case "$PART" in
-            rules | python) tools/ci/install_rust.sh ;;
-            *) tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev \
-                 libx11-xcb-dev libfontconfig-dev libvulkan-dev ;;
-          esac
+          tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev mesa-vulkan-drivers mold python3-pil
           rustup default stable
-      # The third-party crates only: Horizon's own are compiled every time. The test parts build the same ones with the
-      # same features, so they share one entry, saved by the part that builds nearly all of them.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !contains(fromJSON('["rules", "python", "mod-tools", "parity"]'), matrix.part) }}
+          sudo fallocate -l 16G /mnt/rod.swap
+          sudo chmod 600 /mnt/rod.swap
+          sudo mkswap /mnt/rod.swap
+          sudo swapon /mnt/rod.swap
+          printf '[profile.dev.package.horizon-mod-api-gen]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C linker-features=-lld -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          icd=$(find /usr/share/vulkan/icd.d -name '*lvp*json' | head -1)
+          test -n "$icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: self-check-${{ (endsWith(matrix.part, '-tests') && matrix.part != 'launcher-tests') && 'tests' || matrix.part }}
-          save-if: ${{ !endsWith(matrix.part, '-tests') || matrix.part == 'other-tests' || matrix.part == 'launcher-tests' }}
-          workspaces: ${{ startsWith(matrix.part, 'launcher-') && 'launcher -> target' || '. -> target' }}
-      # Optimizing the mod API generator holds up every crate after it for about two minutes; in these builds it runs
-      # for seconds. Here and not in Cargo.toml, whose level suits the jobs that run it on the whole game.
-      - name: Build the generator with light optimization
-        run: printf '[profile.dev.package.horizon-mod-api-gen]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
-      # Compiling the client's unit tests comes close to these runners' 16 GB: swap instead of a killed job.
-      - name: Add swap
+          shared-key: self-check-tests
+          save-if: false
+      - name: Extract only the pinned rod model, textures and vanilla method evidence
+        shell: bash
         run: |
-          sudo fallocate -l 12G /mnt/self-check.swap
-          sudo chmod 600 /mnt/self-check.swap
-          sudo mkswap /mnt/self-check.swap > /dev/null
-          sudo swapon /mnt/self-check.swap
-      - name: Run this part
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rod-assets" "$RUNNER_TEMP/rod-proof"/{base,head}
+          hash=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["client_sha1"])')
+          curl -fsSL --retry 3 "https://piston-data.mojang.com/v1/objects/$hash/client.jar" -o "$RUNNER_TEMP/client.jar"
+          echo "$hash  $RUNNER_TEMP/client.jar" | sha1sum -c -
+          /usr/bin/python3 - <<'PY'
+          import os, pathlib, json, zipfile, io
+          from PIL import Image
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"rod-assets"
+          jar=zipfile.ZipFile(pathlib.Path(os.environ["RUNNER_TEMP"])/"client.jar")
+          names=set(jar.namelist())
+          def write(path,data):
+              p=root/path; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(data)
+          def copy(path):
+              data=jar.read(path); write(path,data); return data
+          def identifier(value):
+              return value.split(":",1) if ":" in value else ("minecraft",value)
+          definition=json.loads(copy("assets/minecraft/items/fishing_rod.json"))
+          assert definition["model"]["property"]=="minecraft:fishing_rod_cast"
+          seen=set()
+          def model(name):
+              if name in seen:return
+              seen.add(name)
+              ns,path=identifier(name)
+              file=f"assets/{ns}/models/{path}.json"
+              if file not in names:
+                  assert path.startswith("builtin/"), (name,file)
+                  return
+              value=json.loads(copy(file))
+              if "parent" in value:model(value["parent"])
+              for texture in value.get("textures",{}).values():
+                  if texture.startswith("#"):continue
+                  n,p=identifier(texture)
+                  copy(f"assets/{n}/textures/{p}.png")
+          for leaf, expected in [("on_true","minecraft:item/fishing_rod_cast"),("on_false","minecraft:item/fishing_rod")]:
+              value=definition["model"][leaf]
+              assert value["model"]==expected, value
+              model(value["model"])
+          write("items.json",json.dumps({"minecraft:fishing_rod":{"minecraft:item_model":"minecraft:fishing_rod","minecraft:max_stack_size":1}}).encode())
+          write("assets/minecraft/atlases/items.json",b'{"sources":[{"type":"directory","source":"item","prefix":"item/"}]}')
+          atlas=Image.new("RGBA",(32,16))
+          for x,name in [(0,"fishing_rod"),(16,"fishing_rod_cast")]:
+              img=Image.open(root/f"assets/minecraft/textures/item/{name}.png").convert("RGBA")
+              assert img.size==(16,16)
+              atlas.paste(img,(x,0))
+          write("atlas.rgba",atlas.tobytes())
+          print("PINNED_ROD_MODEL_DEFINITION",definition["model"]["property"],definition["model"]["on_true"]["model"],definition["model"]["on_false"]["model"])
+          PY
+          jar tf "$RUNNER_TEMP/client.jar" | grep -E '/(FishingRodCast|FishingHookRenderer)\.class$' | while IFS= read -r entry; do
+            name=${entry%.class}; javap -c -p -classpath "$RUNNER_TEMP/client.jar" "${name//\//.}" | sed -n '1,260p'
+          done > "$RUNNER_TEMP/rod-proof/vanilla-bytecode.txt"
+          test -s "$RUNNER_TEMP/rod-proof/vanilla-bytecode.txt"
+          grep -E 'getHoldingArm|getMainHandItem|getOffhandItem|fishing' "$RUNNER_TEMP/rod-proof/vanilla-bytecode.txt" | head -n 60 || true
+      - name: Production model selection, bake, hand pose and actual Vulkan pixels on base and candidate
+        shell: bash
         run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
-          env -u GITHUB_REPOSITORY python3 tools/pr_ready.py --base "$BASE" --part "$PART" --results "$RUNNER_TEMP/results"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/rod-proof/probe.rs" <<'RUST'
+          
+          #[cfg(test)]
+          mod hosted_rod_model_proof_32191 {
+              use super::*;
+              use horizon_assets::item_model::{Context, DisplayContext, LayerContent, NoEnv, OwnerState};
+              use horizon_client::first_person::{ItemPose, item_pose};
+              use horizon_client::hud::Rect;
+              use horizon_client::item_render::{ItemRenderer, LayerGeometry, NoHost, WorldSink, stack_view};
+              use horizon_world::item_defaults::ItemData;
+              use horizon_world::native_load_context::{DataLoadOrigin, LoadContext, LoadInputs};
+              use std::{collections::{BTreeMap, HashMap}, fs, path::{Path, PathBuf}, sync::Arc};
+          
+              fn write_png(path: &Path, pixels: &[u8]) {
+                  let mut encoder = png::Encoder::new(fs::File::create(path).unwrap(), 64, 64);
+                  encoder.set_color(png::ColorType::Rgba);
+                  encoder.set_depth(png::BitDepth::Eight);
+                  encoder.write_header().unwrap().write_image_data(pixels).unwrap();
+              }
+          
+              #[test]
+              fn actual_pinned_rod_model_and_first_person_quads() {
+                  let root = PathBuf::from(std::env::var_os("ROD_RESOURCES").unwrap());
+                  let out = PathBuf::from(std::env::var_os("ROD_OUTPUT").unwrap());
+                  let baseline = std::env::var("ROD_SIDE").unwrap() == "base";
+                  let inputs = Arc::new(LoadInputs::new(BTreeMap::new(), root.join("settings")));
+                  let data = ItemData::load(&root, LoadContext::new(DataLoadOrigin::ClientPreload, inputs, [])).unwrap();
+                  let renderer = ItemRenderer::load(&horizon_assets::resource_source::ResourceRoot::directory(root.clone()), &data).unwrap();
+                  let atlas = fs::read(root.join("atlas.rgba")).unwrap();
+                  assert_eq!(atlas.len(), 32*16*4);
+                  let sprites = HashMap::from([
+                      ("item/fishing_rod".to_owned(), Rect {u0:0.0,v0:0.0,u1:0.5,v1:1.0,w:16,h:16}),
+                      ("item/fishing_rod_cast".to_owned(), Rect {u0:0.5,v0:0.0,u1:1.0,v1:1.0,w:16,h:16}),
+                  ]);
+                  let rod = ItemStack::new("minecraft:fishing_rod", 1);
+                  let view = stack_view(&rod);
+                  for main_left in [false, true] {
+                      for hand in Hand::BOTH {
+                          let left = main_left != (hand == Hand::Off);
+                          let display = if left {DisplayContext::FirstPersonLeftHand} else {DisplayContext::FirstPersonRightHand};
+                          let seed = if left {3} else {4};
+                          let pose = item_pose(left, 0.0, 0.0, ItemPose::Swing);
+                          let centre = pose.transform_point3(glam::Vec3::ZERO);
+                          let camera = glam::Mat4::from_translation(glam::Vec3::new(0.0,0.0,0.5))
+                              * glam::Mat4::from_scale(glam::Vec3::new(1.75,1.75,0.15))
+                              * glam::Mat4::from_translation(-centre);
+                          let render = |cast: bool| {
+                              let owner = OwnerState {fishing_cast_with_this_item:cast,main_arm_left:main_left,..Default::default()};
+                              let context = Context {display,owner:Some(&owner),level:None,seed};
+                              let choice = renderer.models.resolve(&view,&context,&NoEnv);
+                              assert_eq!(choice.layers.len(),1);
+                              let LayerContent::Model { model } = &choice.layers[0].content else {panic!("expected rod model")};
+                              let model = model.clone();
+                              let expected = if cast {"minecraft:item/fishing_rod_cast"} else {"minecraft:item/fishing_rod"};
+                              assert_eq!(model,expected);
+                              let state = renderer.resolve(&view, display, Some(&owner), None, seed, &NoEnv);
+                              assert_eq!(state.layers.len(),1);
+                              let LayerGeometry::Quads(baked) = &state.layers[0].geometry else {panic!("no baked model")};
+                              assert!(!baked.quads.is_empty());
+                              assert!(baked.quads.iter().all(|q| q.material.sprite == expected), "actual texture material");
+                              let mut vertices=Vec::new();
+                              state.submit(&renderer,&sprites,&NoHost,pose,&mut WorldSink {
+                                  out:&mut vertices,light:0xf0f0,lights:None,glint:None,tier:0,core:Default::default()
+                              });
+                              assert!(!vertices.is_empty());
+                              let pixels = horizon_client::gfx::entity_pixel_test::render(&vertices,[32,16],&atlas,camera,false).unwrap();
+                              assert_eq!(pixels.len(),64*64*4);
+                              let visible = pixels.chunks_exact(4).filter(|p|p[0]!=0||p[1]!=0||p[2]!=0).count();
+                              assert!(visible>8,"no rendered rod pixels");
+                              (model, vertices.len(), pixels, visible)
+                          };
+                          let uncast=render(false);
+                          let cast=render(true);
+                          assert_ne!(uncast.2,cast.2,"actual baked rod models must produce different pixels");
+                          let side=if main_left {"left_main"} else {"right_main"};
+                          let which=if hand==Hand::Main {"main"} else {"off"};
+                          let cases=[
+                              ("no_hook",None,false,false),
+                              ("main_rod",Some(&rod),true,hand==Hand::Main),
+                              ("off_rod",Some(&rod),false,hand==Hand::Off),
+                              ("both_rods",Some(&rod),true,hand==Hand::Main),
+                          ];
+                          for (name,active,main,expected) in cases {
+                              if (name=="main_rod" && hand==Hand::Off)||(name=="off_rod" && hand==Hand::Main) {
+                                  // No rod in the non-holding hand in these single-rod cases.
+                                  continue;
+                              }
+                              let actual=fishing_cast_for_drawn_hand(hand,&rod,active,main);
+                              let got=render(actual);
+                              let want = if expected {&cast} else {&uncast};
+                              let agreed=got.2==want.2;
+                              if baseline {
+                                  assert_eq!(agreed, !((name=="off_rod"&&hand==Hand::Off)||(name=="both_rods"&&hand==Hand::Off)), "{side} {name} {which}");
+                              } else {
+                                  assert!(agreed,"{side} {name} {which}");
+                              }
+                              println!("ROD_MODEL_PROOF {side} {name} {which} {actual} {expected} {} {} {} {agreed}",got.0,got.1,got.3);
+                              write_png(&out.join(format!("{side}-{name}-{which}.png")),&got.2);
+                          }
+                      }
+                  }
+                  println!("ROD_ACTUAL_MODEL_GPU_PROOF_OK");
+              }
+          }
+          
+          RUST
+          for side in base head; do
+              if [ "$side" = base ]; then sha=ceabd35737f14f0513eb56913e411af05441eb7c; else sha=45afdec13b3430c076bccf8a341995f025f435f8; fi
+              git reset --hard "$sha"
+              test "$(git rev-parse HEAD)" = "$sha"
+              if [ "$side" = base ]; then
+                  python3 - <<'PY'
+          from pathlib import Path
+          p=Path("crates/horizon-client/src/game/interface/frame_geometry.rs")
+          s=p.read_text()
+          anchor="use horizon_client::breaking::CrackSprite;\n"
+          original="self.main_hand_rod() && self.cast_rod() == Some(&stack);"
+          assert s.count(original)==1 and s.count(anchor)==1
+          # Expose only the exact old production expression to the identical harness.
+          # The body is mechanically unchanged, with the unused hand passed through.
+          s=s.replace(anchor,anchor+"\nfn fishing_cast_for_drawn_hand(_hand: Hand, drawn: &ItemStack, cast_rod: Option<&ItemStack>, main_hand_rod: bool) -> bool {\n    main_hand_rod && cast_rod == Some(drawn)\n}\n")
+          s=s.replace(original,"fishing_cast_for_drawn_hand(hand, &stack, self.cast_rod(), self.main_hand_rod());")
+          p.write_text(s)
+          PY
+              fi
+              cat "$RUNNER_TEMP/rod-proof/probe.rs" >> crates/horizon-client/src/game/interface/frame_geometry.rs
+              ROD_SIDE="$side" ROD_RESOURCES="$RUNNER_TEMP/rod-assets" ROD_OUTPUT="$RUNNER_TEMP/rod-proof/$side" \
+                cargo test --locked -p horizon-client --bin horizon-client actual_pinned_rod_model_and_first_person_quads -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/rod-proof/$side.log"
+              grep -q 'test result: ok. 1 passed;' "$RUNNER_TEMP/rod-proof/$side.log"
+              grep -q 'ROD_ACTUAL_MODEL_GPU_PROOF_OK' "$RUNNER_TEMP/rod-proof/$side.log"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p=Path(os.environ["RUNNER_TEMP"])/"rod-proof"
+          a={f.name:f for f in (p/"base").glob("*.png")}
+          b={f.name:f for f in (p/"head").glob("*.png")}
+          assert set(a)==set(b) and len(a)==12, sorted(a)
+          changed=sorted(k for k in a if a[k].read_bytes()!=b[k].read_bytes())
+          assert changed==sorted(f"{side}-{case}-off.png" for side in ["left_main","right_main"] for case in ["off_rod","both_rods"]), changed
+          print("ACTUAL_MODEL_PAIRED_FRAMES",len(a),"changed",len(changed),changed)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
         with:
-          name: self-check-${{ matrix.part }}
-          path: ${{ runner.temp }}/results
-          retention-days: 1
-  result:
-    needs: [plan, part]
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      BASE: ${{ needs.plan.outputs.base }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: self-check-*
-          path: ${{ runner.temp }}/results
-      - name: The block for the pull request
-        shell: bash # with pipefail: a failed check fails this job through tee
-        run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
-          python3 tools/pr_ready.py --base "$BASE" --merge "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+          name: paired-rod-render-proof
+          path: |
+            ${{ runner.temp }}/rod-proof/base.log
+            ${{ runner.temp }}/rod-proof/head.log
+            ${{ runner.temp }}/rod-proof/base/*.png
+            ${{ runner.temp }}/rod-proof/head/*.png
+          retention-days: 7
