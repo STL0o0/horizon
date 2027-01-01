@@ -72,14 +72,20 @@ impl Scene {
             // The real factory selects vs_cloud for the instanced cloud layout.
             // Use the unfiltered vertex body for the independently ordered reference.
             let start = source.find("@vertex fn vs_cloud(").expect("cloud vertex");
-            let end = start + source[start..].find("@fragment fn fs_cloud").expect("cloud fragment");
-            source.replace_range(start..end, r#"
+            let end = start
+                + source[start..]
+                    .find("@fragment fn fs_cloud")
+                    .expect("cloud fragment");
+            source.replace_range(
+                start..end,
+                r#"
 @vertex fn vs_cloud(@location(0) quad: u32, @builtin(vertex_index) corner: u32) -> CloudOut {
     let at = cloud_quad(quad, corner);
     return CloudOut(globals.view_proj * vec4(world_warp_point(at.position), 1.0),
         cloud.colors[at.light], length(at.position));
 }
-"#);
+"#,
+            );
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,

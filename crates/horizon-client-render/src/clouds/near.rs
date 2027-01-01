@@ -33,6 +33,7 @@ impl Near {
         self.count = 0;
     }
 
+    /// `CloudRenderer.buildMesh` and `buildExtrudedCell` for only the near rings.
     /// The full mesh still builds once per snap outside the layer. Only this small
     /// list follows the camera's cell at heights where the near plane can expose
     /// inward faces, and the shader skips the same cells in the large stream.
@@ -84,8 +85,7 @@ impl Near {
             if !filled(x, z) {
                 continue;
             }
-            let empty = [(0, -1), (0, 1), (-1, 0), (1, 0)]
-                .map(|(dx, dz)| !filled(x + dx, z + dz));
+            let empty = [(0, -1), (0, 1), (-1, 0), (1, 0)].map(|(dx, dz)| !filled(x + dx, z + dz));
             for (direction, inward) in faces(face_mask(x, z, bottom, empty)) {
                 let face = match direction {
                     _ if inward => 6 + direction,
@@ -132,7 +132,10 @@ impl Near {
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.count > 0 {
-            pass.set_vertex_buffer(0, self.buffer.as_ref().expect("near cloud buffer").slice(..));
+            pass.set_vertex_buffer(
+                0,
+                self.buffer.as_ref().expect("near cloud buffer").slice(..),
+            );
             pass.draw_indexed(0..6, 0, 0..self.count);
         }
     }

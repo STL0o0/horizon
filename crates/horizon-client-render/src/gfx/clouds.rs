@@ -58,14 +58,19 @@ impl Renderer {
                     self.cloud_rebuild.forget();
                     return None;
                 };
-                if self.cloud_rebuild.near.prepare(
-                    &self.device,
-                    encoder,
-                    &mut self.uploads,
-                    input,
-                    &mut uniform,
-                    !oit && !pack_draws_clouds,
-                ).is_none() {
+                if self
+                    .cloud_rebuild
+                    .near
+                    .prepare(
+                        &self.device,
+                        encoder,
+                        &mut self.uploads,
+                        input,
+                        &mut uniform,
+                        !oit && !pack_draws_clouds,
+                    )
+                    .is_none()
+                {
                     self.cloud_rebuild.forget();
                     return None;
                 }

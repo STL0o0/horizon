@@ -260,11 +260,15 @@ struct CloudOut {
     let packed = select(quad, quad ^ (1u << 30u), near);
     if outside && !near {
         let face = quad & 15u;
-        let cell = vec2(f32(bitcast<i32>(quad) >> 18u), f32(bitcast<i32>(quad << 14u) >> 18u));
-        let rel = abs(cell - floor(-cloud.offset.xz / 12.0));
         // Inward faces outside the slab otherwise follow the snapped origin. The near list,
         // where present, also replaces the exterior faces of its camera-centred rings.
-        if (face >= 6u && face < 12u) || (cloud.offset.w > 0.0 && rel.x + rel.y <= cloud.offset.w) {
+        var skip = face >= 6u && face < 12u;
+        if cloud.offset.w > 0.0 {
+            let cell = vec2(f32(bitcast<i32>(quad) >> 18u), f32(bitcast<i32>(quad << 14u) >> 18u));
+            let rel = abs(cell - floor(-cloud.offset.xz / 12.0));
+            skip = skip || rel.x + rel.y <= cloud.offset.w;
+        }
+        if skip {
             return CloudOut(vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0), 0.0);
         }
     }
