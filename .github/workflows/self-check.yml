@@ -1,135 +1,554 @@
-name: self-check
-# tools/pr_ready.py on a fork's free GitHub runners, one runner per part (pr_ready's PARTS), for contributors whose
-# machine is small or busy: `gh workflow run self-check.yml --repo <you>/horizon --ref <branch>`. The result job prints
-# the block to paste into the pull request, as one local run would. Started by hand and in forks only: this
-# repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
-# crates in the fork's Actions cache (docs/ci-runners.md#forks).
+name: cloud-near-comparison
 on:
-  workflow_dispatch:
-    inputs:
-      upstream:
-        description: The repository the pull request goes to
-        default: horizon-rust/horizon
+  push:
+    branches: ['ci/32783-near-clouds']
 permissions:
   contents: read
-concurrency:
-  group: self-check-${{ github.ref }}
-  cancel-in-progress: true
-env:
-  UPSTREAM: ${{ inputs.upstream || 'horizon-rust/horizon' }}
-  HORIZON_TELEMETRY_URL: "off"
-  # A backend Linux lacks: GPU tests return early, as in `checks`. The result job's block says so.
-  WGPU_BACKEND: dx12
 jobs:
-  plan:
-    if: github.repository != 'horizon-rust/horizon'
+  actual-pixels:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      parts: ${{ steps.parts.outputs.parts }}
-      base: ${{ steps.parts.outputs.base }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      # Every job checks against this one commit, however far the main repository moves meanwhile.
-      - name: Which parts does this branch need?
-        id: parts
-        run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" main
-          base=$(git rev-parse FETCH_HEAD)
-          parts=$(python3 tools/pr_ready.py --base "$base" --list-parts)
-          printf 'base=%s\nparts=%s\n' "$base" "$parts" | tee -a "$GITHUB_OUTPUT"
-  part:
-    name: ${{ matrix.part }}
-    needs: plan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ${{ fromJSON(needs.plan.outputs.parts) }}
+    timeout-minutes: 75
     env:
-      BASE: ${{ needs.plan.outputs.base }}
-      PART: ${{ matrix.part }}
-      # Nothing is built twice here, so incremental state and debug info only cost time, memory and disk.
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_NET_RETRY: "5"
-      # The launcher's tests read cargo's own output.
       CARGO_TERM_COLOR: never
       HORIZON_NO_AUDIO: "1"
-      HORIZON_LAUNCHER_NO_SELF_UPDATE: "1"
+      HORIZON_GPU_TESTS_REQUIRE_ADAPTER: "1"
+      WGPU_BACKEND: vulkan
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 85127b669af04874c5d054f5936cd4b7fbc111aa
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - name: Install Rust and the headers the game and the launcher link against
+      - name: Install Rust and Mesa software Vulkan
         env:
           HOSTED: "true"
           HORIZON_NO_SCCACHE: "1"
         run: |
-          case "$PART" in
-            rules | python) tools/ci/install_rust.sh ;;
-            *) tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev \
-                 libx11-xcb-dev libfontconfig-dev libvulkan-dev ;;
-          esac
+          tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools
           rustup default stable
-      # The third-party crates only: Horizon's own are compiled every time. The test parts build the same ones with the
-      # same features, so they share one entry, saved by the part that builds nearly all of them.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !contains(fromJSON('["rules", "python", "mod-tools", "parity"]'), matrix.part) }}
-        with:
-          shared-key: self-check-${{ (endsWith(matrix.part, '-tests') && matrix.part != 'launcher-tests') && 'tests' || matrix.part }}
-          save-if: ${{ !endsWith(matrix.part, '-tests') || matrix.part == 'other-tests' || matrix.part == 'launcher-tests' }}
-          workspaces: ${{ startsWith(matrix.part, 'launcher-') && 'launcher -> target' || '. -> target' }}
-      # Optimizing the mod API generator holds up every crate after it for about two minutes; in these builds it runs
-      # for seconds. Here and not in Cargo.toml, whose level suits the jobs that run it on the whole game.
-      - name: Build the generator with light optimization
-        run: printf '[profile.dev.package.horizon-mod-api-gen]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
-      # Compiling the client's unit tests comes close to these runners' 16 GB: swap instead of a killed job.
-      - name: Add swap
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' | head -1)
+          test -f "$icd"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          VK_ICD_FILENAMES="$icd" vulkaninfo --summary
+
+      - name: Compare actual baseline and candidate renderer pixels
+        shell: bash
         run: |
-          sudo fallocate -l 12G /mnt/self-check.swap
-          sudo chmod 600 /mnt/self-check.swap
-          sudo mkswap /mnt/self-check.swap > /dev/null
-          sudo swapon /mnt/self-check.swap
-      - name: Run this part
-        run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
-          env -u GITHUB_REPOSITORY python3 tools/pr_ready.py --base "$BASE" --part "$PART" --results "$RUNNER_TEMP/results"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
+          set -euo pipefail
+          proof="$RUNNER_TEMP/cloud-pixel-proof"
+          mkdir -p "$proof"
+          cat > "$RUNNER_TEMP/base-probe.rs" <<'RS'
+          
+          fn camera_ring_reference(input: &Input<'_>, offset: [f32; 3], radius: i32) -> Vec<u32> {
+              let (w, h, filled) = input.texture;
+              let camera = [offset[0], offset[2]].map(|o| (-o / 12.).floor() as i32);
+              let drift = crate::clouds::drift(input.time, input.partial_tick, *w) * 0.030_000_001;
+              let origin = [
+                  input.camera.x + drift + f64::from(offset[0]),
+                  input.camera.z + 3.96 + f64::from(offset[2]),
+              ].map(|o| (o / 12.).round() as i32);
+              let occupied = |x: i32, z: i32| {
+                  let (x,z)=(origin[0]+x,origin[1]+z);
+                  filled[(z.rem_euclid(*h as i32)* *w as i32 + x.rem_euclid(*w as i32)) as usize]
+              };
+              let mut out=Vec::new();
+              for (rx,rz) in crate::clouds::cells(radius) {
+                  let (x,z)=(rx+camera[0],rz+camera[1]);
+                  if !occupied(x,z) {continue;}
+                  let empty=[(0,-1),(0,1),(-1,0),(1,0)].map(|(dx,dz)|!occupied(x+dx,z+dz));
+                  let mask=crate::clouds::face_mask(rx,rz,offset[1],empty);
+                  for (direction,inward) in crate::clouds::faces(mask) {
+                      let face=match direction {_ if inward=>6+direction,0=>1,1=>0,side=>side};
+                      out.push(((x as u32)<<18)|((z as u32&0x3fff)<<4)|u32::from(face));
+                  }
+              }
+              out
+          }
+          
+          #[test]
+          fn hosted_cloud_order_probe_32783() {
+              let _gpu=test_gpu::lock();
+              let adapter=test_gpu::adapter().expect("actual GPU adapter");
+              let (device,queue)=test_gpu::request_device(&adapter,&wgpu::DeviceDescriptor{required_features:oit::features(&adapter),..Default::default()}).unwrap();
+              assert!(oit::supported(&device));
+              assert!(crate::clouds::gpu::supported(&adapter,&device),"compute and indirect support required");
+              eprintln!("CLOUDADAPTER {:?}",adapter.get_info());
+              let queue=submit::Queue::new(queue,false);
+              let mut uploads=upload::Uploads::new(&device);
+              let scene=Scene::new(&device);
+              let mut oit=cloud_oit_scene(&device,&scene);
+              let random=(16,16,(0..256).map(|i|(i*7+i/16*3)%5<3).collect::<Vec<_>>());
+              let line=(16,16,(0..256).map(|i|i%16==8&&(8..=10).contains(&(i/16))).collect::<Vec<_>>());
+              let buffer=|size,usage|device.create_buffer(&wgpu::BufferDescriptor{
+                  label:None,size,usage:usage|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false,
+              });
+              let result=buffer(3*PIXELS,wgpu::BufferUsages::MAP_READ);
+              let mut inside=0usize;
+              let mut above=0usize;
+              for gpu in [false,true] {
+                  let range=if gpu {64} else {4};
+                  let inputs=[
+                      ("inside-a",&random,13.,f64::from(CLOUD_HEIGHT)+2.,13.),
+                      ("inside-b",&random,25.,f64::from(CLOUD_HEIGHT)+2.,37.),
+                      ("inside-c",&random,37.,f64::from(CLOUD_HEIGHT)+1.,41.),
+                      ("inside-d",&random,43.,f64::from(CLOUD_HEIGHT)+3.,25.),
+                      ("boundary-above-a",&random,13.,f64::from(CLOUD_HEIGHT)+4.1,13.),
+                      ("boundary-above-b",&random,25.,f64::from(CLOUD_HEIGHT)+4.01,37.),
+                      ("boundary-above-c",&random,37.,f64::from(CLOUD_HEIGHT)+4.1,41.),
+                      ("boundary-above-d",&random,43.,f64::from(CLOUD_HEIGHT)+4.01,25.),
+                      ("boundary-below-a",&random,13.,f64::from(CLOUD_HEIGHT)-0.1,13.),
+                      ("boundary-below-b",&random,25.,f64::from(CLOUD_HEIGHT)-0.01,37.),
+                      ("boundary-below-c",&random,37.,f64::from(CLOUD_HEIGHT)-0.1,41.),
+                      ("boundary-below-d",&random,43.,f64::from(CLOUD_HEIGHT)-0.01,25.),
+                      ("boundary-above-stand-in",&random,49.5,f64::from(CLOUD_HEIGHT)+4.1,17.),
+                      ("boundary-below-stand-in",&random,-1.5,f64::from(CLOUD_HEIGHT)-0.01,30.),
+                      ("author-above",&line,6.,f64::from(CLOUD_HEIGHT)+4.1,42.),
+                      ("author-below",&line,6.,f64::from(CLOUD_HEIGHT)-0.1,42.),
+                  ];
+                  for (name,tex,x,y,z) in inputs {
+                      let input=|x,z|Input{
+                          texture:tex,uv:[0.5;2],camera:glam::DVec3::new(96.+x,y,96.+z-3.96),
+                          height:CLOUD_HEIGHT,time:0,partial_tick:0.,range,fast:false,color:[0.86,0.72,0.94,0.6],
+                      };
+                      let camera=input(x,z);
+                      let mut cpu=Rebuild::default();
+                      let mut mesh=Mesh::default();
+                      let mut vertices=None;
+                      let mut instances=buffer(4,wgpu::BufferUsages::VERTEX);
+                      let mut computed=Rebuild::new(&adapter,&device,None);
+                      let mut encoder=device.create_command_encoder(&Default::default());
+                      let (count,uniform,draw)=if gpu {
+                          let (u,d)=computed.gpu.prepare(&device,&mut encoder,&mut uploads,None,&camera).expect("GPU cloud path");
+                          (0,u,Some(d))
+                      } else {
+                          let _=cpu.prepare(Target{mesh:&mut mesh,instances:&mut instances,vertices:&mut vertices},&device,&queue,&input(1.,1.),false).unwrap();
+                          let (n,u)=cpu.prepare(Target{mesh:&mut mesh,instances:&mut instances,vertices:&mut vertices},&device,&queue,&camera,false).unwrap();
+                          (n,u,None)
+                      };
+                      let reference=camera_ring_reference(&camera,uniform.offset(),crate::clouds::radius_cells(range)+6);
+                      assert!(!reference.is_empty());
+                      let expected=buffer(reference.len() as u64*4,wgpu::BufferUsages::VERTEX);
+                      uploads.buffer(&mut encoder,&expected,0,bytemuck::cast_slice(&reference));
+                      uploads.buffer(&mut encoder,&scene.info,0,bytemuck::bytes_of(&uniform));
+                      uploads.finish(&encoder);
+                      queue.submit([encoder.finish()]);
+                      let looks=if name.starts_with("author") {
+                          let d=if name.ends_with("above") {-1.} else {1.};
+                          vec![Vec3::new(0.,d*0.04,-1.),Vec3::new(0.15,d*0.05,-1.),Vec3::new(-0.15,d*0.05,-1.),Vec3::new(0.,d*0.15,-1.)]
+                      } else {
+                          [[1.,0.],[-1.,0.],[0.,1.],[0.,-1.],[1.,1.],[1.,-1.],[-1.,1.],[-1.,-1.]]
+                              .map(|a|Vec3::new(a[0],if name.contains("above") {-0.04} else {0.04},a[1])).to_vec()
+                      };
+                      for (i,look) in looks.into_iter().enumerate() {
+                          let mut encoder=device.create_command_encoder(&Default::default());
+                          scene.view(&mut uploads,&mut encoder,look,(16*range) as f32);
+                          let actual=match &draw {Some(d)=>Stream::Indirect(d),None=>Stream::Direct(&instances,count)};
+                          scene.draw(&mut encoder,actual,&result,0);
+                          scene.draw(&mut encoder,Stream::Direct(&expected,reference.len() as u32),&result,PIXELS);
+                          if !gpu {
+                              let ranges=cpu.tiles().iter().map(|t|count+t.first_quad..count+t.first_quad+t.quad_count).collect::<Vec<_>>();
+                              draw_actual_cloud_oit(&scene,&mut oit,&device,&mut uploads,&mut encoder,&instances,&ranges,&result,2*PIXELS);
+                          }
+                          uploads.finish(&encoder);
+                          queue.submit([encoder.finish()]);
+                          result.slice(..).map_async(wgpu::MapMode::Read,|r|r.unwrap());
+                          device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                          {
+                              let data=result.slice(..).get_mapped_range().unwrap();
+                              let (a,rest)=data.split_at(PIXELS as usize);
+                              let (b,o)=rest.split_at(PIXELS as usize);
+                              if let Ok(dir)=std::env::var("CLOUD_PROOF_DIR") {
+                                  let path=std::path::Path::new(&dir);
+                                  std::fs::write(path.join(format!("{name}-{gpu}-{i}-actual.rgba")),a).unwrap();
+                                  std::fs::write(path.join(format!("{name}-{gpu}-{i}-reference.rgba")),b).unwrap();
+                                  if !gpu {
+                                      std::fs::write(path.join(format!("{name}-{gpu}-{i}-oit.rgba")),o).unwrap();
+                                      let oit_nonzero=o.chunks_exact(4).filter(|p|p.iter().any(|&v|v!=0)).count();
+                                      assert!(oit_nonzero>0,"OIT control must really draw clouds {name} {i}");
+                                      eprintln!("CLOUDOIT {name} {i} nonzero={oit_nonzero}");
+                                  }
+                              }
+                              let off=a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a,b)|a!=b).count();
+                              let nonzero=b.chunks_exact(4).filter(|p|p[3]!=0).count();
+                              if off>0 {
+                                  if name.starts_with("inside") {inside+=1;} else {above+=1;}
+                                  if let Ok(dir)=std::env::var("CLOUD_PROOF_DIR") {
+                                      let mut pixels=Vec::with_capacity((SIDE*SIDE*8) as usize);
+                                      for (ar,br) in a.chunks_exact((SIDE*4) as usize).zip(b.chunks_exact((SIDE*4) as usize)){
+                                          pixels.extend_from_slice(ar);pixels.extend_from_slice(br);
+                                      }
+                                      let file=std::fs::File::create(std::path::Path::new(&dir).join(format!("{name}-{gpu}-{i}.png"))).unwrap();
+                                      let mut enc=png::Encoder::new(file,SIDE*2,SIDE);
+                                      enc.set_color(png::ColorType::Rgba);
+                                      enc.set_depth(png::BitDepth::Eight);
+                                      enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+                                  }
+                              }
+                              eprintln!("CLOUDPROBE {name} gpu={gpu} view={i} off={off} nonzero={nonzero} offset={:?}",uniform.offset());
+                          }
+                          result.unmap();
+                      }
+                  }
+              }
+              eprintln!("CLOUDSUMMARY classic differing inside={inside} author={above}");
+              
+          }
+          
+          
+          fn cloud_oit_scene(device:&wgpu::Device,scene:&Scene)->oit::Oit {
+              let (terrain,_empty)=crate::gfx::native_pack::tests::terrain_layouts(device);
+              let entity=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{
+                  label:None,entries:&entity_binding_entries(),
+              });
+              let uniform=wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,
+                  has_dynamic_offset:false,min_binding_size:None};
+              let weather=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{
+                  label:None,entries:&[wgpu::BindGroupLayoutEntry{
+                      binding:1,visibility:wgpu::ShaderStages::VERTEX,ty:uniform,count:None,
+                  }],
+              });
+              let entries=[
+                  (0,uniform),
+                  (1,wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},
+                      view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}),
+                  (2,wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                  (3,uniform),
+              ].map(|(binding,ty)|wgpu::BindGroupLayoutEntry{binding,visibility:wgpu::ShaderStages::VERTEX_FRAGMENT,ty,count:None});
+              let border=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:None,entries:&entries});
+              let clouds=[0,1].map(|i|scene.pipeline.get_bind_group_layout(i));
+              let mut oit=oit::Oit::new(device,&terrain,None,[&entity,&weather,&border],[&clouds[0],&clouds[1]],
+                  [1.0,2048.0],wgpu::TextureFormat::Rgba8Unorm);
+              assert!(oit.fit(device,[SIDE,SIDE]));
+              oit
+          }
+          
+          fn draw_actual_cloud_oit(
+              scene:&Scene,oit:&mut oit::Oit,device:&wgpu::Device,uploads:&mut upload::Uploads,
+              encoder:&mut wgpu::CommandEncoder,instances:&wgpu::Buffer,ranges:&[std::ops::Range<u32>],
+              result:&wgpu::Buffer,offset:u64,
+          ) {
+              let projection=Mat4::perspective_infinite_reverse_rh(1.4,1.,0.05);
+              oit.prepare(device,uploads,encoder,&projection,false,[false,true,false]);
+              {
+                  let _pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
+                      color_attachments:&[Some(wgpu::RenderPassColorAttachment{
+                          view:&scene.target,depth_slice:None,resolve_target:None,
+                          ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store},
+                      })],
+                      depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{
+                          view:&scene.depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(0.),store:wgpu::StoreOp::Store}),
+                          stencil_ops:None,
+                      }),
+                      ..Default::default()
+                  });
+              }
+              let draw=|pass:&mut wgpu::RenderPass<'_>,pipeline:&wgpu::RenderPipeline|{
+                  pass.set_pipeline(pipeline);
+                  pass.set_bind_group(0,&scene.world,&[]);
+                  pass.set_bind_group(1,&scene.cloud,&[]);
+                  pass.set_index_buffer(scene.indices.slice(..),wgpu::IndexFormat::Uint32);
+                  pass.set_vertex_buffer(0,instances.slice(..));
+                  for range in ranges {pass.draw_indexed(0..6,0,range.clone());}
+              };
+              oit.run_stages(encoder,&scene.target,&scene.depth,false,false,&|_,_|{},
+                  &oit::Extras{clouds:Some(&draw),..Default::default()},None);
+              {
+                  let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
+                      color_attachments:&[Some(wgpu::RenderPassColorAttachment{
+                          view:&scene.target,depth_slice:None,resolve_target:None,
+                          ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store},
+                      })],
+                      depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{
+                          view:&scene.depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),
+                          stencil_ops:None,
+                      }),
+                      ..Default::default()
+                  });
+                  oit.draw_composite(&mut pass);
+              }
+              encoder.copy_texture_to_buffer(scene.color.as_image_copy(),wgpu::TexelCopyBufferInfo{
+                  buffer:result,layout:wgpu::TexelCopyBufferLayout{offset,bytes_per_row:Some(SIDE*4),rows_per_image:None},
+              },scene.color.size());
+          }
+          
+          RS
+          cat > "$RUNNER_TEMP/head-probe.rs" <<'RS'
+          
+          fn camera_ring_reference(input: &Input<'_>, offset: [f32; 3], radius: i32) -> Vec<u32> {
+              let (w, h, filled) = input.texture;
+              let camera = [offset[0], offset[2]].map(|o| (-o / 12.).floor() as i32);
+              let drift = crate::clouds::drift(input.time, input.partial_tick, *w) * 0.030_000_001;
+              let origin = [
+                  input.camera.x + drift + f64::from(offset[0]),
+                  input.camera.z + 3.96 + f64::from(offset[2]),
+              ].map(|o| (o / 12.).round() as i32);
+              let occupied = |x: i32, z: i32| {
+                  let (x,z)=(origin[0]+x,origin[1]+z);
+                  filled[(z.rem_euclid(*h as i32)* *w as i32 + x.rem_euclid(*w as i32)) as usize]
+              };
+              let mut out=Vec::new();
+              for (rx,rz) in crate::clouds::cells(radius) {
+                  let (x,z)=(rx+camera[0],rz+camera[1]);
+                  if !occupied(x,z) {continue;}
+                  let empty=[(0,-1),(0,1),(-1,0),(1,0)].map(|(dx,dz)|!occupied(x+dx,z+dz));
+                  let mask=crate::clouds::face_mask(rx,rz,offset[1],empty);
+                  for (direction,inward) in crate::clouds::faces(mask) {
+                      let face=match direction {_ if inward=>6+direction,0=>1,1=>0,side=>side};
+                      out.push(((x as u32)<<18)|((z as u32&0x3fff)<<4)|u32::from(face));
+                  }
+              }
+              out
+          }
+          
+          #[test]
+          fn hosted_cloud_order_probe_32783() {
+              let _gpu=test_gpu::lock();
+              let adapter=test_gpu::adapter().expect("actual GPU adapter");
+              let (device,queue)=test_gpu::request_device(&adapter,&wgpu::DeviceDescriptor{required_features:oit::features(&adapter),..Default::default()}).unwrap();
+              assert!(oit::supported(&device));
+              assert!(crate::clouds::gpu::supported(&adapter,&device),"compute and indirect support required");
+              eprintln!("CLOUDADAPTER {:?}",adapter.get_info());
+              let queue=submit::Queue::new(queue,false);
+              let mut uploads=upload::Uploads::new(&device);
+              let scene=Scene::new(&device);
+              let reference_scene=Scene::with_vertex(&device,"vs_cloud_reference");
+              let mut oit=cloud_oit_scene(&device,&scene);
+              let random=(16,16,(0..256).map(|i|(i*7+i/16*3)%5<3).collect::<Vec<_>>());
+              let line=(16,16,(0..256).map(|i|i%16==8&&(8..=10).contains(&(i/16))).collect::<Vec<_>>());
+              let buffer=|size,usage|device.create_buffer(&wgpu::BufferDescriptor{
+                  label:None,size,usage:usage|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false,
+              });
+              let result=buffer(3*PIXELS,wgpu::BufferUsages::MAP_READ);
+              let mut inside=0usize;
+              let mut above=0usize;
+              for gpu in [false,true] {
+                  let range=if gpu {64} else {4};
+                  let inputs=[
+                      ("inside-a",&random,13.,f64::from(CLOUD_HEIGHT)+2.,13.),
+                      ("inside-b",&random,25.,f64::from(CLOUD_HEIGHT)+2.,37.),
+                      ("inside-c",&random,37.,f64::from(CLOUD_HEIGHT)+1.,41.),
+                      ("inside-d",&random,43.,f64::from(CLOUD_HEIGHT)+3.,25.),
+                      ("boundary-above-a",&random,13.,f64::from(CLOUD_HEIGHT)+4.1,13.),
+                      ("boundary-above-b",&random,25.,f64::from(CLOUD_HEIGHT)+4.01,37.),
+                      ("boundary-above-c",&random,37.,f64::from(CLOUD_HEIGHT)+4.1,41.),
+                      ("boundary-above-d",&random,43.,f64::from(CLOUD_HEIGHT)+4.01,25.),
+                      ("boundary-below-a",&random,13.,f64::from(CLOUD_HEIGHT)-0.1,13.),
+                      ("boundary-below-b",&random,25.,f64::from(CLOUD_HEIGHT)-0.01,37.),
+                      ("boundary-below-c",&random,37.,f64::from(CLOUD_HEIGHT)-0.1,41.),
+                      ("boundary-below-d",&random,43.,f64::from(CLOUD_HEIGHT)-0.01,25.),
+                      ("boundary-above-stand-in",&random,49.5,f64::from(CLOUD_HEIGHT)+4.1,17.),
+                      ("boundary-below-stand-in",&random,-1.5,f64::from(CLOUD_HEIGHT)-0.01,30.),
+                      ("author-above",&line,6.,f64::from(CLOUD_HEIGHT)+4.1,42.),
+                      ("author-below",&line,6.,f64::from(CLOUD_HEIGHT)-0.1,42.),
+                  ];
+                  for (name,tex,x,y,z) in inputs {
+                      let input=|x,z|Input{
+                          texture:tex,uv:[0.5;2],camera:glam::DVec3::new(96.+x,y,96.+z-3.96),
+                          height:CLOUD_HEIGHT,time:0,partial_tick:0.,range,fast:false,color:[0.86,0.72,0.94,0.6],
+                      };
+                      let camera=input(x,z);
+                      let mut cpu=Rebuild::default();
+                      let mut mesh=Mesh::default();
+                      let mut vertices=None;
+                      let mut instances=buffer(4,wgpu::BufferUsages::VERTEX);
+                      let mut computed=Rebuild::new(&adapter,&device,None);
+                      let mut encoder=device.create_command_encoder(&Default::default());
+                      let (count,mut uniform,draw)=if gpu {
+                          let (u,d)=computed.gpu.prepare(&device,&mut encoder,&mut uploads,None,&camera).expect("GPU cloud path");
+                          (0,u,Some(d))
+                      } else {
+                          let _=cpu.prepare(Target{mesh:&mut mesh,instances:&mut instances,vertices:&mut vertices},&device,&queue,&input(1.,1.),false).unwrap();
+                          let (n,u)=cpu.prepare(Target{mesh:&mut mesh,instances:&mut instances,vertices:&mut vertices},&device,&queue,&camera,false).unwrap();
+                          (n,u,None)
+                      };
+                      let mut near=crate::clouds::near::Near::default();
+                      near.prepare(&device,&mut encoder,&mut uploads,&camera,&mut uniform,true).unwrap();
+                      let reference=camera_ring_reference(&camera,uniform.offset(),crate::clouds::radius_cells(range)+6);
+                      assert!(!reference.is_empty());
+                      let expected=buffer(reference.len() as u64*4,wgpu::BufferUsages::VERTEX);
+                      uploads.buffer(&mut encoder,&expected,0,bytemuck::cast_slice(&reference));
+                      uploads.buffer(&mut encoder,&scene.info,0,bytemuck::bytes_of(&uniform));
+                      uploads.buffer(&mut encoder,&reference_scene.info,0,bytemuck::bytes_of(&uniform));
+                      uploads.finish(&encoder);
+                      queue.submit([encoder.finish()]);
+                      let looks=if name.starts_with("author") {
+                          let d=if name.ends_with("above") {-1.} else {1.};
+                          vec![Vec3::new(0.,d*0.04,-1.),Vec3::new(0.15,d*0.05,-1.),Vec3::new(-0.15,d*0.05,-1.),Vec3::new(0.,d*0.15,-1.)]
+                      } else {
+                          [[1.,0.],[-1.,0.],[0.,1.],[0.,-1.],[1.,1.],[1.,-1.],[-1.,1.],[-1.,-1.]]
+                              .map(|a|Vec3::new(a[0],if name.contains("above") {-0.04} else {0.04},a[1])).to_vec()
+                      };
+                      for (i,look) in looks.into_iter().enumerate() {
+                          let mut encoder=device.create_command_encoder(&Default::default());
+                          scene.view(&mut uploads,&mut encoder,look,(16*range) as f32);
+                          reference_scene.view(&mut uploads,&mut encoder,look,(16*range) as f32);
+                          let actual=match &draw {Some(d)=>Stream::Indirect(d),None=>Stream::Direct(&instances,count)};
+                          scene.draw_with_near(&mut encoder,actual,Some(&near),&result,0);
+                          reference_scene.draw(&mut encoder,Stream::Direct(&expected,reference.len() as u32),&result,PIXELS);
+                          if !gpu {
+                              let ranges=cpu.tiles().iter().map(|t|count+t.first_quad..count+t.first_quad+t.quad_count).collect::<Vec<_>>();
+                              draw_actual_cloud_oit(&scene,&mut oit,&device,&mut uploads,&mut encoder,&instances,&ranges,&result,2*PIXELS);
+                          }
+                          uploads.finish(&encoder);
+                          queue.submit([encoder.finish()]);
+                          result.slice(..).map_async(wgpu::MapMode::Read,|r|r.unwrap());
+                          device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                          {
+                              let data=result.slice(..).get_mapped_range().unwrap();
+                              let (a,rest)=data.split_at(PIXELS as usize);
+                              let (b,o)=rest.split_at(PIXELS as usize);
+                              if let Ok(dir)=std::env::var("CLOUD_PROOF_DIR") {
+                                  let path=std::path::Path::new(&dir);
+                                  std::fs::write(path.join(format!("{name}-{gpu}-{i}-actual.rgba")),a).unwrap();
+                                  std::fs::write(path.join(format!("{name}-{gpu}-{i}-reference.rgba")),b).unwrap();
+                                  if !gpu {
+                                      std::fs::write(path.join(format!("{name}-{gpu}-{i}-oit.rgba")),o).unwrap();
+                                      let oit_nonzero=o.chunks_exact(4).filter(|p|p.iter().any(|&v|v!=0)).count();
+                                      assert!(oit_nonzero>0,"OIT control must really draw clouds {name} {i}");
+                                      eprintln!("CLOUDOIT {name} {i} nonzero={oit_nonzero}");
+                                  }
+                              }
+                              let off=a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a,b)|a!=b).count();
+                              let nonzero=b.chunks_exact(4).filter(|p|p[3]!=0).count();
+                              if off>0 {
+                                  if name.starts_with("inside") {inside+=1;} else {above+=1;}
+                                  if let Ok(dir)=std::env::var("CLOUD_PROOF_DIR") {
+                                      let mut pixels=Vec::with_capacity((SIDE*SIDE*8) as usize);
+                                      for (ar,br) in a.chunks_exact((SIDE*4) as usize).zip(b.chunks_exact((SIDE*4) as usize)){
+                                          pixels.extend_from_slice(ar);pixels.extend_from_slice(br);
+                                      }
+                                      let file=std::fs::File::create(std::path::Path::new(&dir).join(format!("{name}-{gpu}-{i}.png"))).unwrap();
+                                      let mut enc=png::Encoder::new(file,SIDE*2,SIDE);
+                                      enc.set_color(png::ColorType::Rgba);
+                                      enc.set_depth(png::BitDepth::Eight);
+                                      enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+                                  }
+                              }
+                              eprintln!("CLOUDPROBE {name} gpu={gpu} view={i} off={off} nonzero={nonzero} offset={:?}",uniform.offset());
+                          }
+                          result.unmap();
+                      }
+                  }
+              }
+              eprintln!("CLOUDSUMMARY classic differing inside={inside} author={above}");
+              
+          }
+          
+          
+          fn cloud_oit_scene(device:&wgpu::Device,scene:&Scene)->oit::Oit {
+              let (terrain,_empty)=crate::gfx::native_pack::tests::terrain_layouts(device);
+              let entity=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{
+                  label:None,entries:&entity_binding_entries(),
+              });
+              let uniform=wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,
+                  has_dynamic_offset:false,min_binding_size:None};
+              let weather=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{
+                  label:None,entries:&[wgpu::BindGroupLayoutEntry{
+                      binding:1,visibility:wgpu::ShaderStages::VERTEX,ty:uniform,count:None,
+                  }],
+              });
+              let entries=[
+                  (0,uniform),
+                  (1,wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},
+                      view_dimension:wgpu::TextureViewDimension::D2,multisampled:false}),
+                  (2,wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                  (3,uniform),
+              ].map(|(binding,ty)|wgpu::BindGroupLayoutEntry{binding,visibility:wgpu::ShaderStages::VERTEX_FRAGMENT,ty,count:None});
+              let border=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:None,entries:&entries});
+              let clouds=[0,1].map(|i|scene.pipeline.get_bind_group_layout(i));
+              let mut oit=oit::Oit::new(device,&terrain,None,[&entity,&weather,&border],[&clouds[0],&clouds[1]],
+                  [1.0,2048.0],wgpu::TextureFormat::Rgba8Unorm);
+              assert!(oit.fit(device,[SIDE,SIDE]));
+              oit
+          }
+          
+          fn draw_actual_cloud_oit(
+              scene:&Scene,oit:&mut oit::Oit,device:&wgpu::Device,uploads:&mut upload::Uploads,
+              encoder:&mut wgpu::CommandEncoder,instances:&wgpu::Buffer,ranges:&[std::ops::Range<u32>],
+              result:&wgpu::Buffer,offset:u64,
+          ) {
+              let projection=Mat4::perspective_infinite_reverse_rh(1.4,1.,0.05);
+              oit.prepare(device,uploads,encoder,&projection,false,[false,true,false]);
+              {
+                  let _pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
+                      color_attachments:&[Some(wgpu::RenderPassColorAttachment{
+                          view:&scene.target,depth_slice:None,resolve_target:None,
+                          ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store},
+                      })],
+                      depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{
+                          view:&scene.depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(0.),store:wgpu::StoreOp::Store}),
+                          stencil_ops:None,
+                      }),
+                      ..Default::default()
+                  });
+              }
+              let draw=|pass:&mut wgpu::RenderPass<'_>,pipeline:&wgpu::RenderPipeline|{
+                  pass.set_pipeline(pipeline);
+                  pass.set_bind_group(0,&scene.world,&[]);
+                  pass.set_bind_group(1,&scene.cloud,&[]);
+                  pass.set_index_buffer(scene.indices.slice(..),wgpu::IndexFormat::Uint32);
+                  pass.set_vertex_buffer(0,instances.slice(..));
+                  for range in ranges {pass.draw_indexed(0..6,0,range.clone());}
+              };
+              oit.run_stages(encoder,&scene.target,&scene.depth,false,false,&|_,_|{},
+                  &oit::Extras{clouds:Some(&draw),..Default::default()},None);
+              {
+                  let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
+                      color_attachments:&[Some(wgpu::RenderPassColorAttachment{
+                          view:&scene.target,depth_slice:None,resolve_target:None,
+                          ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store},
+                      })],
+                      depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{
+                          view:&scene.depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),
+                          stencil_ops:None,
+                      }),
+                      ..Default::default()
+                  });
+                  oit.draw_composite(&mut pass);
+              }
+              encoder.copy_texture_to_buffer(scene.color.as_image_copy(),wgpu::TexelCopyBufferInfo{
+                  buffer:result,layout:wgpu::TexelCopyBufferLayout{offset,bytes_per_row:Some(SIDE*4),rows_per_image:None},
+              },scene.color.size());
+          }
+          
+          RS
+          for side in base head; do
+            if [ "$side" = base ]; then sha=85127b669af04874c5d054f5936cd4b7fbc111aa; else sha=9c4a6fcf537661dd333c4f0fea470ee0be35316c; fi
+            git reset --hard "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            mkdir -p "$proof/$side"
+            export CLOUD_PROOF_DIR="$proof/$side"
+            cat "$RUNNER_TEMP/$side-probe.rs" >> crates/horizon-client-render/src/gfx/clouds/tests.rs
+            cargo test --locked -p horizon-client-render --lib hosted_cloud_order_probe_32783 -- --nocapture --test-threads=1 2>&1 | tee "$proof/$side/test.log"
+            grep -F 'test result: ok. 1 passed;' "$proof/$side/test.log"
+            if [ "$side" = head ]; then
+              cargo test --locked -p horizon-client-render --lib translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer -- --nocapture --test-threads=1 2>&1 | tee "$proof/head/regression.log"
+              grep -F 'test result: ok. 1 passed;' "$proof/head/regression.log"
+            fi
+          done
+          python3 - "$proof" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          def diff(a,b):
+              a,b=a.read_bytes(),b.read_bytes()
+              assert len(a)==len(b)==16384
+              return sum(a[i:i+4]!=b[i:i+4] for i in range(0,len(a),4))
+          for f in sorted((p/'base').glob('*-reference.rgba')):
+              stem=f.name.removesuffix('-reference.rgba')
+              base=p/'base'/(stem+'-actual.rgba')
+              head=p/'head'/(stem+'-actual.rgba')
+              oit=p/'base'/(stem+'-oit.rgba')
+              print('COMPARE',stem,'base',diff(base,f),'head',diff(head,f),'oit_delta',diff(oit,p/'head'/oit.name) if oit.exists() else 'n/a')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() }}
         with:
-          name: self-check-${{ matrix.part }}
-          path: ${{ runner.temp }}/results
-          retention-days: 1
-  result:
-    needs: [plan, part]
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      BASE: ${{ needs.plan.outputs.base }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: self-check-*
-          path: ${{ runner.temp }}/results
-      - name: The block for the pull request
-        shell: bash # with pipefail: a failed check fails this job through tee
-        run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
-          python3 tools/pr_ready.py --base "$BASE" --merge "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+          name: cloud-pixel-comparison
+          path: ${{ runner.temp }}/cloud-pixel-proof
