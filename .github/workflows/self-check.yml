@@ -317,7 +317,7 @@ jobs:
               let queue=submit::Queue::new(queue,false);
               let mut uploads=upload::Uploads::new(&device);
               let scene=Scene::new(&device);
-              let reference_scene=Scene::with_vertex(&device,"vs_cloud_reference");
+              let reference_scene=Scene::with_reference(&device,true);
               let mut oit=cloud_oit_scene(&device,&scene);
               let random=(16,16,(0..256).map(|i|(i*7+i/16*3)%5<3).collect::<Vec<_>>());
               let line=(16,16,(0..256).map(|i|i%16==8&&(8..=10).contains(&(i/16))).collect::<Vec<_>>());
@@ -519,7 +519,7 @@ jobs:
           
           RS
           for side in base head; do
-            if [ "$side" = base ]; then sha=85127b669af04874c5d054f5936cd4b7fbc111aa; else sha=9c4a6fcf537661dd333c4f0fea470ee0be35316c; fi
+            if [ "$side" = base ]; then sha=85127b669af04874c5d054f5936cd4b7fbc111aa; else sha=7be2d6bec835aceaf607587c99b0846e3fc12bae; fi
             git reset --hard "$sha"
             test "$(git rev-parse HEAD)" = "$sha"
             mkdir -p "$proof/$side"
@@ -527,10 +527,6 @@ jobs:
             cat "$RUNNER_TEMP/$side-probe.rs" >> crates/horizon-client-render/src/gfx/clouds/tests.rs
             cargo test --locked -p horizon-client-render --lib hosted_cloud_order_probe_32783 -- --nocapture --test-threads=1 2>&1 | tee "$proof/$side/test.log"
             grep -F 'test result: ok. 1 passed;' "$proof/$side/test.log"
-            if [ "$side" = head ]; then
-              cargo test --locked -p horizon-client-render --lib translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer -- --nocapture --test-threads=1 2>&1 | tee "$proof/head/regression.log"
-              grep -F 'test result: ok. 1 passed;' "$proof/head/regression.log"
-            fi
           done
           python3 - "$proof" <<'PY'
           from pathlib import Path
@@ -547,6 +543,13 @@ jobs:
               oit=p/'base'/(stem+'-oit.rgba')
               print('COMPARE',stem,'base',diff(base,f),'head',diff(head,f),'oit_delta',diff(oit,p/'head'/oit.name) if oit.exists() else 'n/a')
           PY
+      - name: Exercise permanent camera-ring regression with real Vulkan
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "7be2d6bec835aceaf607587c99b0846e3fc12bae"
+          cargo test --locked -p horizon-client-render --lib translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/cloud-pixel-proof/head/regression.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/cloud-pixel-proof/head/regression.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() }}
         with:
