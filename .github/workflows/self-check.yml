@@ -5,6 +5,8 @@ name: self-check
 # repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
 # crates in the fork's Actions cache (docs/ci-runners.md#forks).
 on:
+  push:
+    branches: ['ci/31563-5ab4efd6']
   workflow_dispatch:
     inputs:
       upstream:
@@ -31,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 5ab4efd62bd904e25677322771e5f7af4b7fd0fc
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -38,8 +41,8 @@ jobs:
       - name: Which parts does this branch need?
         id: parts
         run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" main
-          base=$(git rev-parse FETCH_HEAD)
+          test "$(git rev-parse HEAD)" = "5ab4efd62bd904e25677322771e5f7af4b7fd0fc"
+          base=d6f11911f67826ffb2d6aeb4c30077ac4155ee8e
           parts=$(python3 tools/pr_ready.py --base "$base" --list-parts)
           printf 'base=%s\nparts=%s\n' "$base" "$parts" | tee -a "$GITHUB_OUTPUT"
   part:
@@ -65,6 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 5ab4efd62bd904e25677322771e5f7af4b7fd0fc
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -101,6 +105,25 @@ jobs:
           sudo chmod 600 /mnt/self-check.swap
           sudo mkswap /mnt/self-check.swap > /dev/null
           sudo swapon /mnt/self-check.swap
+      - name: Verify exact head
+        run: test "$(git rev-parse HEAD)" = "5ab4efd62bd904e25677322771e5f7af4b7fd0fc"
+      - name: Check port ledger
+        if: matrix.part == 'rules'
+        run: |
+          hash=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["client_sha1"])')
+          curl -fsSL --retry 3 "https://piston-data.mojang.com/v1/objects/$hash/client.jar" -o "$RUNNER_TEMP/client.jar"
+          echo "$hash  $RUNNER_TEMP/client.jar" | sha1sum --check
+          python3 tools/port_ledger.py build --jar "$RUNNER_TEMP/client.jar"
+          python3 tools/port_ledger.py check --base "$BASE"
+      - name: Verify named path cache regressions
+        if: matrix.part == 'client-lib-tests'
+        shell: bash
+        run: |
+          for name in static_cache_admission_matches_all_neighbour_column_subsets static_cache_bypasses_absent_neighbour_chunks static_cache_bypasses_positions_outside_the_packed_domain a_region_write_invalidates_the_lenders_neighbour_scan static_cache_clears_the_cube_around_an_updated_block; do
+            cargo test --locked -p horizon-client-render --lib "$name" | tee "$RUNNER_TEMP/$name.log"
+            grep -F "::$name ... ok" "$RUNNER_TEMP/$name.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$name.log"
+          done
       - name: Run this part
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
@@ -121,6 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 5ab4efd62bd904e25677322771e5f7af4b7fd0fc
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -133,3 +157,191 @@ jobs:
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
           python3 tools/pr_ready.py --base "$BASE" --merge "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+  production-proof:
+    name: Paired production World path cache benchmark
+    if: github.repository != 'horizon-rust/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_FAST_DEBUG: "0"
+      CARGO_NET_RETRY: "5"
+      CARGO_TERM_COLOR: never
+      HORIZON_NO_AUDIO: "1"
+      HORIZON_LAUNCHER_NO_SELF_UPDATE: "1"
+      BASE: d6f11911f67826ffb2d6aeb4c30077ac4155ee8e
+      HEAD_SHA: 5ab4efd62bd904e25677322771e5f7af4b7fd0fc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5ab4efd62bd904e25677322771e5f7af4b7fd0fc
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Install Rust and headers
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev
+          rustup default stable
+          rustc -Vv
+          lscpu
+          sudo fallocate -l 12G /mnt/path-proof.swap
+          sudo chmod 600 /mnt/path-proof.swap
+          sudo mkswap /mnt/path-proof.swap > /dev/null
+          sudo swapon /mnt/path-proof.swap
+      - name: Compile identical fixture on base and candidate, measure both on the same runner
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/path-probe.rs" <<'RS'
+          
+          #[cfg(test)]
+          mod hosted_path_cache_proof_31563 {
+              use super::*;
+              use horizon_world::registry::BlockStateId;
+              use std::{cell::Cell, collections::HashSet, hint::black_box, sync::Arc, time::Instant};
+          
+              #[test]
+              fn paired_real_world_path_cache() {
+                  const N: usize = 256;
+                  const PASSES: usize = 128;
+                  for name in ["interior", "edge", "corner", "mixed", "missing"] {
+                      let mut world = World::new(BlockStateId(0), 0);
+                      for cx in -3..=3 {
+                          for cz in -3..=3 {
+                              if name == "missing" && (cx, cz) == (0, 0) {
+                                  continue;
+                              }
+                              world.chunks.insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                          }
+                      }
+                      world.enable_path_type_cache();
+                      let mut candidates = Vec::new();
+                      if name == "missing" {
+                          for y in 0..512 {
+                              for z in [2,4,7,10,13] {
+                                  candidates.push(BlockPos::new(-1,y,z));
+                              }
+                          }
+                      } else {
+                          let offsets: &[(i32,i32)] = match name {
+                              "interior" => &[(2,2),(8,8),(13,13)],
+                              "edge" => &[(0,8),(15,8),(8,0),(8,15)],
+                              "corner" => &[(0,0),(0,15),(15,0),(15,15)],
+                              "mixed" => &[(8,8),(0,8),(15,8),(8,0),(8,15),(0,0),(0,15),(15,0),(15,15)],
+                              _ => unreachable!(),
+                          };
+                          for y in 0..32 {
+                              for cx in -2..=2 {
+                                  for cz in -2..=2 {
+                                      for &(x,z) in offsets {
+                                          candidates.push(BlockPos::new(cx*16+x,y,cz*16+z));
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      let mut used = HashSet::new();
+                      let positions: Vec<_> = candidates.into_iter()
+                          .filter(|p| used.insert(slot(p.pack() as u64, STATIC_SLOTS-1)))
+                          .take(N).collect();
+                      assert_eq!(positions.len(),N);
+                      let expected = name != "missing";
+                      for &pos in &positions {
+                          assert_eq!(world.static_cacheable(pos),expected);
+                          assert_eq!(world.cached_static_path_type(pos, || PathType::Walkable),PathType::Walkable);
+                      }
+                      let reads = N*PASSES;
+                      for sample in 0..7 {
+                          let start=Instant::now();
+                          let mut admitted=0usize;
+                          for _ in 0..PASSES {
+                              for &pos in &positions {
+                                  admitted += usize::from(black_box(world.static_cacheable(black_box(pos))));
+                              }
+                          }
+                          let guard_ns=start.elapsed().as_nanos() as f64/reads as f64;
+                          let misses=Cell::new(0usize);
+                          let mut total=0u64;
+                          let start=Instant::now();
+                          for _ in 0..PASSES {
+                              for &pos in &positions {
+                                  let kind=world.cached_static_path_type(black_box(pos), || {
+                                      misses.set(misses.get()+1);
+                                      PathType::Walkable
+                                  });
+                                  total += black_box(kind as u8) as u64;
+                              }
+                          }
+                          let cache_ns=start.elapsed().as_nanos() as f64/reads as f64;
+                          assert_eq!(admitted,if expected {reads} else {0});
+                          assert_eq!(misses.get(),if expected {0} else {reads});
+                          assert_eq!(total,reads as u64 * PathType::Walkable as u8 as u64);
+                          eprintln!("PATHPROOF {name} {sample} {admitted} {} {total} {guard_ns:.3} {cache_ns:.3}",misses.get());
+                      }
+                  }
+              }
+          }
+          RS
+          source_file=crates/horizon-client-render/src/world/path_type_cache.rs
+          for side in A B; do
+            if [ "$side" = A ]; then sha="$BASE"; else sha="$HEAD_SHA"; fi
+            git checkout --detach "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            echo "Building $side at $sha"
+            cat "$RUNNER_TEMP/path-probe.rs" >> "$source_file"
+            if ! cargo test --locked --profile fast -p horizon-client-render --lib --no-run --message-format=json > "$RUNNER_TEMP/$side.json"; then
+              python3 -c 'import json,sys; [print(m.get("rendered") or m.get("message")) for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-message" and (m:=v.get("message",{})).get("level")=="error"]' "$RUNNER_TEMP/$side.json"
+              exit 1
+            fi
+            exe=$(python3 -c 'import json,sys; print(next(v["executable"] for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-artifact" and v.get("executable") and v.get("target",{}).get("name")=="horizon_client_render"))' "$RUNNER_TEMP/$side.json")
+            cp "$exe" "$RUNNER_TEMP/probe-$side"
+            git restore -- "$source_file"
+          done
+          for run in A1 B1 B2 A2; do
+            "$RUNNER_TEMP/probe-${run:0:1}" paired_real_world_path_cache --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/$run.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$run.log"
+          done
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          
+          import pathlib,statistics,os,re
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          cases=["interior","edge","corner","mixed","missing"]
+          samples={}
+          outcomes={}
+          pat=re.compile(r"PATHPROOF (\w+) ([0-6]) (\d+) (\d+) (\d+) ([0-9.]+) ([0-9.]+)$")
+          for run in ("A1","B1","B2","A2"):
+              content=(root/(run+".log")).read_text()
+              assert "test result: ok. 1 passed; 0 failed;" in content,run
+              rows=[]
+              for line in content.splitlines():
+                  m=pat.search(line)
+                  if not m: continue
+                  name,idx,admitted,misses,checksum,guard,cache=m.groups()
+                  rows.append((name,int(idx)))
+                  samples.setdefault((run[0],name),[]).append((float(guard),float(cache)))
+                  outcomes.setdefault(name,set()).add((admitted,misses,checksum))
+              assert rows==[(name,i) for name in cases for i in range(7)],(run,rows)
+          gains={}
+          for name in cases:
+              assert len(outcomes[name])==1,(name,outcomes[name])
+              assert len(samples["A",name])==len(samples["B",name])==14
+              a,b=samples["A",name],samples["B",name]
+              ag,ac=(statistics.median(row[i] for row in a) for i in (0,1))
+              bg,bc=(statistics.median(row[i] for row in b) for i in (0,1))
+              gains[name]=(bg/ag,bc/ac)
+              print(f"{name}: outcomes={next(iter(outcomes[name]))}; guard ns/op {ag:.3f} -> {bg:.3f} ({100*(bg/ag-1):+.2f}%); cache ns/op {ac:.3f} -> {bc:.3f} ({100*(bc/ac-1):+.2f}%)")
+          assert gains["edge"][0]<.95 and gains["corner"][0]<.95,gains
+          assert min(gains["edge"][1],gains["corner"][1],gains["mixed"][1])<.97,gains
+          print("PASS: all 140 samples, four Rust invocations, exact admission counts, cache misses and result checksums, and real guard/cache speed gates.")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() }}
+        with:
+          name: paired-path-cache-cpu
+          path: |
+            ${{ runner.temp }}/A1.log
+            ${{ runner.temp }}/B1.log
+            ${{ runner.temp }}/B2.log
+            ${{ runner.temp }}/A2.log
