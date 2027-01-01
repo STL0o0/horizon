@@ -25,10 +25,10 @@ enum Stream<'a> {
 
 impl Scene {
     fn new(device: &wgpu::Device) -> Self {
-        Self::with_vertex(device, "vs_cloud")
+        Self::with_reference(device, false)
     }
 
-    fn with_vertex(device: &wgpu::Device, vertex: &'static str) -> Self {
+    fn with_reference(device: &wgpu::Device, reference: bool) -> Self {
         let indices = Renderer::quad_indices(device, 1).unwrap();
         let uniform = |size| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -67,21 +67,23 @@ impl Scene {
             bind_group_layouts: &[Some(&bindings), Some(&bindings)],
             ..Default::default()
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(
-                if vertex == "vs_cloud_reference" {
-                    entity_shader() + r#"
-@vertex fn vs_cloud_reference(@location(0) quad: u32, @builtin(vertex_index) corner: u32) -> CloudOut {
+        let mut source = entity_shader();
+        if reference {
+            // The real factory selects vs_cloud for the instanced cloud layout.
+            // Use the unfiltered vertex body for the independently ordered reference.
+            let start = source.find("@vertex fn vs_cloud(").expect("cloud vertex");
+            let end = start + source[start..].find("@fragment fn fs_cloud").expect("cloud fragment");
+            source.replace_range(start..end, r#"
+@vertex fn vs_cloud(@location(0) quad: u32, @builtin(vertex_index) corner: u32) -> CloudOut {
     let at = cloud_quad(quad, corner);
     return CloudOut(globals.view_proj * vec4(world_warp_point(at.position), 1.0),
         cloud.colors[at.light], length(at.position));
-}"#
-                } else {
-                    entity_shader()
-                }
-                .into(),
-            ),
+}
+"#);
+        }
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let pipeline = entity_pipeline_factory(
@@ -100,7 +102,7 @@ impl Scene {
             bias: Default::default(),
             blend: wgpu::BlendState::ALPHA_BLENDING,
             clouds: true,
-            vertex,
+            vertex: "vs_cloud",
             fragment: "fs_cloud",
             write_mask: wgpu::ColorWrites::ALL,
         });
@@ -582,7 +584,7 @@ fn translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer() {
     let queue = submit::Queue::new(queue, false);
     let mut uploads = upload::Uploads::new(&device);
     let scene = Scene::new(&device);
-    let reference_scene = Scene::with_vertex(&device, "vs_cloud_reference");
+    let reference_scene = Scene::with_reference(&device, true);
     let random = (
         16,
         16,
