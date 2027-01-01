@@ -13,7 +13,8 @@ pub fn data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBu
         if let Some(d) = path("APPDATA") {
             return d;
         }
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+        // iOS also keeps persistent app data under its sandbox’s Library, not ~/.local/share.
         if let Some(h) = &home {
             return h.join("Library/Application Support");
         }
@@ -318,7 +319,7 @@ mod tests {
         let launch = LaunchArguments::for_command(&command).unwrap();
         let expected = if cfg!(windows) {
             cwd.join("roaming/horizon")
-        } else if cfg!(target_os = "macos") {
+        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
             cwd.join("user/Library/Application Support/horizon")
         } else {
             cwd.join("data/horizon")
