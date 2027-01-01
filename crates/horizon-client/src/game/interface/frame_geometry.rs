@@ -4,7 +4,7 @@
 use super::*;
 use horizon_client::breaking::CrackSprite;
 
-/// A hand renderer can be showing an older copy of the held stack during an equip
+/// `FishingRodCast.get`: a hand renderer can show an older copy of a stack during an equip
 /// animation. The active hook belongs to the current rod's hand (main first),
 /// and only its matching drawn stack has the cast model.
 fn fishing_cast_for_drawn_hand(
@@ -438,12 +438,8 @@ impl Game<'_> {
                 owner.is_selected = false;
                 owner.is_carried = false;
             }
-            owner.fishing_cast_with_this_item = fishing_cast_for_drawn_hand(
-                hand,
-                &stack,
-                self.cast_rod(),
-                self.main_hand_rod(),
-            );
+            owner.fishing_cast_with_this_item =
+                fishing_cast_for_drawn_hand(hand, &stack, self.cast_rod(), self.main_hand_rod());
             let using = owner.using_this_item && owner.use_item_remaining_ticks > 0;
             let ticks_used =
                 owner.use_duration as f32 - (owner.use_item_remaining_ticks as f32 - a + 1.0);
