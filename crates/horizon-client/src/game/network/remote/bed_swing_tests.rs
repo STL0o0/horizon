@@ -85,7 +85,7 @@ fn bed_cases(registry: &BlockRegistry, b: &Behaviours, expect_predicted_bed_swin
         game_master: false,
         respawn_point: None,
     };
-    let air = b.air();
+    let air = registry.default_state("minecraft:air").unwrap();
     let hit = |pos: BlockPos| BlockHit {
         block: pos,
         direction: Direction::Up,
