@@ -604,7 +604,9 @@ fn translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer() {
     let odd = (
         5,
         16,
-        (0..80).map(|i| i % 5 != 1 && (i / 5 + i) % 3 != 0).collect(),
+        (0..80)
+            .map(|i| i % 5 != 1 && (i / 5 + i) % 3 != 0)
+            .collect(),
     );
     // Three filled cells ending immediately before the camera's cell, the reported
     // above-layer case in #32783. Also check its reflection below the layer.
