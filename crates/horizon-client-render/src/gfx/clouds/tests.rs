@@ -747,11 +747,7 @@ fn translucent_clouds_follow_the_camera_ring_inside_and_near_the_layer() {
                     let (vanilla, vanilla_tail) = vanilla.as_chunks::<4>();
                     assert!(actual_tail.is_empty() && vanilla_tail.is_empty());
                     assert!(vanilla.iter().any(|p| p[3] != 0));
-                    let differing = actual
-                        .iter()
-                        .zip(vanilla)
-                        .filter(|(a, b)| a != b)
-                        .count();
+                    let differing = actual.iter().zip(vanilla).filter(|(a, b)| a != b).count();
                     assert_eq!(
                         differing, 0,
                         "camera ({x},{y},{z}), look {look}, compute {gpu}"
