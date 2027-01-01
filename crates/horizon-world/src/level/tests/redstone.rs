@@ -2217,4 +2217,36 @@ fn hooked_wire_signals_match_live_connections_and_ordered_callbacks() {
             );
         }
     }
+
+    // A moving support is absent at the start of the move and present when
+    // the same block's collision shape reaches its destination.
+    w.put(
+        beside,
+        w.id("moving_piston", &[("facing", "east"), ("type", "normal")]),
+    );
+    let stone = w.id("stone", &[]);
+    for (progress, expected) in [(0.0, 0), (1.0, 9)] {
+        w.ticks.add_moving_piston(
+            beside,
+            crate::level::pistons::MovingPiston {
+                moved_state: stone,
+                direction: Direction::East,
+                extending: true,
+                source: false,
+                progress,
+                progress_o: 0.0,
+                last_ticked: 0,
+                death_ticks: 0,
+                id: 0,
+            },
+        );
+        for mode in 1..=3 {
+            let hooked = WireHookLevel::new(&w.level, mode, false, true);
+            assert_eq!(
+                b.signals(&hooked, &w.ticks).signal(at, Direction::West),
+                expected
+            );
+        }
+        w.ticks.take_moving_piston(beside);
+    }
 }
