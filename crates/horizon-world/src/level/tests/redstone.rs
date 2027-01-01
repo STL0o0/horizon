@@ -2175,7 +2175,10 @@ fn hooked_wire_signals_match_live_connections_and_ordered_callbacks() {
                     } else {
                         signals.signal(at, direction.opposite())
                     };
-                    assert_eq!(signal, expected_signal, "round {round}, mode {mode}, {name}");
+                    assert_eq!(
+                        signal, expected_signal,
+                        "round {round}, mode {mode}, {name}"
+                    );
                     assert_eq!(*actual.trace.borrow(), *reference.trace.borrow());
                 }
             }
