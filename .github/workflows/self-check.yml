@@ -68,7 +68,7 @@ jobs:
           def identifier(value):
               return value.split(":",1) if ":" in value else ("minecraft",value)
           definition=json.loads(copy("assets/minecraft/items/fishing_rod.json"))
-          assert definition["model"]["property"]=="minecraft:fishing_rod_cast"
+          assert ":".join(identifier(definition["model"]["property"]))=="minecraft:fishing_rod/cast", definition["model"]["property"]
           seen=set()
           def model(name):
               if name in seen:return
@@ -86,7 +86,7 @@ jobs:
                   copy(f"assets/{n}/textures/{p}.png")
           for leaf, expected in [("on_true","minecraft:item/fishing_rod_cast"),("on_false","minecraft:item/fishing_rod")]:
               value=definition["model"][leaf]
-              assert value["model"]==expected, value
+              assert ":".join(identifier(value["model"]))==expected, value
               model(value["model"])
           write("items.json",json.dumps({"minecraft:fishing_rod":{"minecraft:item_model":"minecraft:fishing_rod","minecraft:max_stack_size":1}}).encode())
           write("assets/minecraft/atlases/items.json",b'{"sources":[{"type":"directory","source":"item","prefix":"item/"}]}')
