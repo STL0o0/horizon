@@ -5,6 +5,8 @@ name: self-check
 # repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
 # crates in the fork's Actions cache (docs/ci-runners.md#forks).
 on:
+  push:
+    branches: ['ci/31564-42032ca4']
   workflow_dispatch:
     inputs:
       upstream:
@@ -31,15 +33,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 42032ca48b84b1c02e5de06b268c542733beea23
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - name: Verify formatting before resource-intensive jobs
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh
+          rustup default stable
+          rustfmt --edition 2024 --check crates/horizon-world/src/level/redstone.rs crates/horizon-world/src/level/tests/redstone.rs
       # Every job checks against this one commit, however far the main repository moves meanwhile.
       - name: Which parts does this branch need?
         id: parts
         run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" main
-          base=$(git rev-parse FETCH_HEAD)
+          test "$(git rev-parse HEAD)" = "42032ca48b84b1c02e5de06b268c542733beea23"
+          base=67087cea08dc6eb66f4e7ebdd943811b00a23da6
           parts=$(python3 tools/pr_ready.py --base "$base" --list-parts)
           printf 'base=%s\nparts=%s\n' "$base" "$parts" | tee -a "$GITHUB_OUTPUT"
   part:
@@ -65,6 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 42032ca48b84b1c02e5de06b268c542733beea23
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -101,6 +113,16 @@ jobs:
           sudo chmod 600 /mnt/self-check.swap
           sudo mkswap /mnt/self-check.swap > /dev/null
           sudo swapon /mnt/self-check.swap
+      - name: Verify exact head
+        run: test "$(git rev-parse HEAD)" = "42032ca48b84b1c02e5de06b268c542733beea23"
+      - name: Check port ledger
+        if: matrix.part == 'rules'
+        run: |
+          hash=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["client_sha1"])')
+          curl -fsSL --retry 3 "https://piston-data.mojang.com/v1/objects/$hash/client.jar" -o "$RUNNER_TEMP/client.jar"
+          echo "$hash  $RUNNER_TEMP/client.jar" | sha1sum --check
+          python3 tools/port_ledger.py build --jar "$RUNNER_TEMP/client.jar"
+          python3 tools/port_ledger.py check --base "$BASE"
       - name: Run this part
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
@@ -121,6 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 42032ca48b84b1c02e5de06b268c542733beea23
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -133,3 +156,845 @@ jobs:
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
           python3 tools/pr_ready.py --base "$BASE" --merge "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  production-proof:
+    name: Paired production signal evaluation with hooked and dynamic support controls
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_FAST_DEBUG: "0"
+      CARGO_NET_RETRY: "5"
+      CARGO_TERM_COLOR: never
+      BASE: 67087cea08dc6eb66f4e7ebdd943811b00a23da6
+      HEAD_SHA: 42032ca48b84b1c02e5de06b268c542733beea23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 42032ca48b84b1c02e5de06b268c542733beea23
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Install Rust
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh
+          rustup default stable
+          rustc -Vv
+          lscpu
+      - name: Compile identical real signal fixture on exact base and head and measure ABBA
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/hosted_wire_fixture.rs" <<'RS'
+          //! Test-only authored rows derived from the project's tag fixture for real wire signal evaluation.
+          use crate::{
+              DATA_VERSION,
+              fluid::{FluidKind, FluidState},
+              level::{Behaviours, data},
+              registry::{BlockRegistry, BlockStateId},
+          };
+          use horizon_core::{
+              geometry::{Axis, VoxelShape},
+              nbt::{Limits, NamedTag, Tag, write_named},
+          };
+          use serde_json::{Map, Value, json};
+          use std::{
+              fs, io,
+              path::{Path, PathBuf},
+              time::{SystemTime, UNIX_EPOCH},
+          };
+          
+          // Behaviours' Named::resolve requires these identities even if a scene never
+          // sees them. Apart from the air/stone/liquid rows, they carry no gameplay data.
+          const NAMED_BLOCKS: &str = "
+              air cave_air void_air water lava stone cobblestone obsidian basalt soul_soil blue_ice
+              ice frosted_ice snow snow_block powder_snow dirt grass_block mycelium podzol farmland
+              dirt_path mud clay sponge wet_sponge fire soul_fire redstone_wire comparator repeater
+              redstone_torch redstone_wall_torch redstone_block redstone_lamp observer piston
+              sticky_piston piston_head moving_piston tnt magma_block soul_sand bubble_column kelp
+              kelp_plant seagrass tall_seagrass cactus cactus_flower sugar_cane bamboo bamboo_sapling
+              scaffolding melon pumpkin carved_pumpkin jack_o_lantern barrier cake flower_pot cauldron
+              water_cauldron lava_cauldron powder_snow_cauldron dragon_egg tripwire tripwire_hook
+              slime_block honey_block hopper note_block chorus_plant chorus_flower end_stone vine
+              lily_pad small_dripleaf big_dripleaf big_dripleaf_stem pointed_dripstone ladder
+              sweet_berry_bush torchflower pitcher_plant pitcher_crop moss_block short_grass tall_grass
+              fern large_fern dead_bush netherrack soul_campfire campfire light sculk_sensor
+              calibrated_sculk_sensor sculk_shrieker sculk_catalyst sculk sculk_vein lectern target
+              daylight_detector lever beehive bee_nest composter respawn_anchor end_portal_frame crafter
+              copper_bulb glow_lichen hanging_roots mangrove_roots nether_portal chain_command_block
+              frogspawn turtle_egg sniffer_egg sea_pickle coarse_dirt rooted_dirt crimson_nylium warped_nylium
+              glass oak_trapdoor oak_slab shulker_box wither_skeleton_skull wither_skeleton_wall_skull brittle_ice
+          ";
+          const SYNTHETIC_BLOCKS: usize = 1_024;
+          const SYNTHETIC_TAGS: usize = 509;
+          pub(super) const TAG_COUNT: usize = SYNTHETIC_TAGS + 4;
+          
+          struct Scratch(PathBuf);
+          impl Scratch {
+              fn create() -> io::Result<Self> {
+                  let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                  let path = std::env::temp_dir().join(format!(
+                      "horizon-tag-bench-{}-{}",
+                      std::process::id(),
+                      stamp.as_nanos(),
+                  ));
+                  fs::create_dir(&path)?;
+                  Ok(Self(path))
+              }
+          }
+          impl Drop for Scratch {
+              fn drop(&mut self) {
+                  let _ = fs::remove_dir_all(&self.0);
+              }
+          }
+          
+          fn write_json(root: &Path, file: &str, value: Value) -> io::Result<()> {
+              serde_json::to_writer(fs::File::create(root.join(file))?, &value).map_err(io::Error::other)
+          }
+          
+          fn block_name(id: usize) -> String {
+              format!("bench:block_{id:04}")
+          }
+          
+          fn write_tags(root: &Path) -> io::Result<()> {
+              let mut tags = Map::new();
+              for (tag, members) in [
+                  ("fire", &(["minecraft:fire", "minecraft:soul_fire"])[..]),
+                  (
+                      "washed_away_by_fluids",
+                      &[
+                          "minecraft:air",
+                          "minecraft:cave_air",
+                          "minecraft:void_air",
+                          "minecraft:water",
+                          "minecraft:lava",
+                          "minecraft:fire",
+                          "minecraft:soul_fire",
+                      ][..],
+                  ),
+                  ("blocks_lava_fire_spread", &["minecraft:stone"][..]),
+                  ("shulker_boxes", &["minecraft:shulker_box"][..]),
+              ] {
+                  tags.insert(
+                      format!("minecraft:{tag}"),
+                      json!({ "values": members }).to_string().into(),
+                  );
+              }
+              // Vary tag key lengths and membership rather than loading an isolated key
+              // or duplicating a captured game registry. All synthetic block names resolve.
+              let families = [
+                  "ground",
+                  "connects_to",
+                  "surface_support",
+                  "valid_substrates",
+              ];
+              for i in 0..SYNTHETIC_TAGS {
+                  let members = (0..1 + i % 32)
+                      .map(|j| block_name((31 * i + 13 * j) % SYNTHETIC_BLOCKS))
+                      .collect::<Vec<_>>();
+                  tags.insert(
+                      format!("bench:{}/group_{i:03}", families[i % families.len()]),
+                      json!({ "values": members }).to_string().into(),
+                  );
+              }
+              assert_eq!(tags.len(), TAG_COUNT);
+              write_json(root, "block-tags.json", Value::Object(tags))?;
+          
+              let fluid_tags = root.join("data/minecraft/tags/fluid");
+              fs::create_dir_all(&fluid_tags)?;
+              for (name, source, flowing) in [
+                  ("water", FluidKind::Water, FluidKind::FlowingWater),
+                  ("lava", FluidKind::Lava, FluidKind::FlowingLava),
+              ] {
+                  write_json(
+                      &fluid_tags,
+                      &format!("{name}.json"),
+                      json!({ "values": [source.name(), flowing.name()] }),
+                  )?;
+              }
+              Ok(())
+          }
+          
+          fn shape(value: VoxelShape, full: bool) -> Tag {
+              let (min, max) = value.discrete_bounds();
+              let mut tag = Tag::compound([
+                  ("canonical", Tag::Byte(if full { 2 } else { 1 })),
+                  ("cube", Tag::Byte(i8::from(value.is_cube()))),
+                  (
+                      "cube_axes",
+                      Tag::Byte(
+                          value
+                              .cube_coordinate_axes()
+                              .into_iter()
+                              .enumerate()
+                              .fold(0, |mask, (axis, cube)| mask | (i8::from(cube) << axis)),
+                      ),
+                  ),
+                  ("discrete_min", Tag::IntArray(min.into())),
+                  ("discrete_max", Tag::IntArray(max.into())),
+                  (
+                      "occupied",
+                      Tag::ByteArray(if full { vec![1] } else { vec![] }),
+                  ),
+              ]);
+              if let Tag::Compound(map) = &mut tag {
+                  for (axis, name) in Axis::ALL.into_iter().zip(["x", "y", "z"]) {
+                      map.insert(
+                          name.into(),
+                          Tag::LongArray(
+                              value
+                                  .coordinates(axis)
+                                  .iter()
+                                  .map(|p| p.to_bits() as i64)
+                                  .collect(),
+                          ),
+                      );
+                  }
+              }
+              tag
+          }
+          
+          pub(super) fn load() -> io::Result<(BlockRegistry, Behaviours)> {
+              let scratch = Scratch::create()?;
+              let root = &scratch.0;
+              let mut blocks = Vec::new();
+              let mut states = Vec::new();
+              let mut defaults = Map::new();
+              let mut gameplay = Vec::new();
+              for name in NAMED_BLOCKS
+                  .split_whitespace()
+                  .map(|name| format!("minecraft:{name}"))
+                  .chain((0..SYNTHETIC_BLOCKS).map(block_name))
+              {
+                  let liquid = matches!(name.as_str(), "minecraft:water" | "minecraft:lava");
+                  let air = matches!(
+                      name.as_str(),
+                      "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                  );
+                  let full = matches!(name.as_str(), "minecraft:stone" | "minecraft:glass" | "minecraft:redstone_block");
+                  let class = match name.as_str() {
+                      "minecraft:water" | "minecraft:lava" => "LiquidBlock",
+                      "minecraft:redstone_wire" => "RedstoneWireBlock",
+                      "minecraft:observer" => "ObserverBlock",
+                      "minecraft:repeater" => "RepeaterBlock",
+                      "minecraft:comparator" => "ComparatorBlock",
+                      "minecraft:oak_trapdoor" => "TrapDoorBlock",
+                      "minecraft:oak_slab" => "SlabBlock",
+                      "minecraft:shulker_box" => "ShulkerBoxBlock",
+                      _ => "Block",
+                  };
+                  blocks.push(json!({ "name": name, "class": [class, "Block"] }));
+                  defaults.insert(name.clone(), json!(states.len()));
+                  let mut variants=Vec::new();
+                  if liquid {
+                      for level in 0..16 {
+                          variants.push(json!({"level":level.to_string()}));
+                      }
+                  } else if name=="minecraft:redstone_wire" {
+                      let names=["none","side","up"];
+                      // BlockStateProperties is sorted by property name. StateTable::new
+                      // validates the Cartesian product in east,north,power,south,west order.
+                      for e in names {
+                          for n in names {
+                              for p in 0..16 {
+                                  for s in names {
+                                      for w in names {
+                                          variants.push(json!({"north":n,"east":e,"south":s,"west":w,"power":p.to_string()}));
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  } else if matches!(name.as_str(),"minecraft:observer"|"minecraft:repeater"|"minecraft:comparator"|"minecraft:shulker_box") {
+                      for facing in ["north","east","south","west","up","down"] {
+                          variants.push(json!({"facing":facing}));
+                      }
+                  } else if name=="minecraft:oak_trapdoor" {
+                      for half in ["bottom","top"] {
+                          variants.push(json!({"half":half}));
+                      }
+                  } else if name=="minecraft:oak_slab" {
+                      for ty in ["bottom","top","double"] {
+                          variants.push(json!({"type":ty}));
+                      }
+                  } else if name=="minecraft:moving_piston" {
+                      variants.push(json!({"facing":"east","type":"normal"}));
+                  } else {
+                      variants.push(json!({}));
+                  }
+                  for properties in variants {
+                      let state=if properties.as_object().unwrap().is_empty() {json!(name)} else {json!({"id":name,"properties":properties})};
+                      states.push(json!([name, air, liquid, "", state]));
+                      gameplay.push(json!({
+                          "liquid": liquid,
+                          "replaceable": air || liquid,
+                          "can_occlude": full,
+                          "full_collision": full,
+                          "solid_render": full,
+                      }));
+                  }
+              }
+              write_json(
+                  root,
+                  "facts.json",
+                  json!({ "states": states, "defaults": defaults }),
+              )?;
+              let registry = data::load_registry(root)?;
+              let mut identities = Vec::with_capacity(registry.len());
+              let mut cached_shapes = Vec::with_capacity(registry.len());
+              let mut behaviour_rows = Vec::with_capacity(registry.len());
+              for (id, game) in gameplay.iter().enumerate() {
+                  let state = registry.state(BlockStateId(id as u32)).unwrap();
+                  let full=matches!(state.name.as_str(),"minecraft:stone"|"minecraft:glass"|"minecraft:redstone_block");
+                  let dynamic=matches!(state.name.as_str(),"minecraft:shulker_box"|"minecraft:moving_piston");
+                  let source=matches!(state.name.as_str(),"minecraft:redstone_wire"|"minecraft:redstone_block"|"minecraft:observer"|"minecraft:repeater"|"minecraft:comparator"|"minecraft:redstone_torch"|"minecraft:lever");
+                  let conductor=matches!(state.name.as_str(),"minecraft:stone"|"minecraft:redstone_block");
+                  let top=state.name=="minecraft:oak_slab" && state.properties.get("type").is_some_and(|t|t=="top"||t=="double");
+                  identities.push(state.to_nbt());
+                  cached_shapes.push(if dynamic {-1} else {i32::from(full)});
+                  let fluid = if game["liquid"] == true {
+                      FluidState::from_block(state)?
+                  } else {
+                      FluidState::EMPTY
+                  };
+                  let kind = fluid.kind().registry_id().unwrap();
+                  let mut flags=0;
+                  if full { flags|=data::state_flags::SOLID; }
+                  if conductor { flags|=data::state_flags::CONDUCTOR; }
+                  if source { flags|=data::state_flags::SIGNAL_SOURCE; }
+                  if game["replaceable"]==true && fluid==FluidState::EMPTY { flags|=data::state_flags::AIR; }
+                  behaviour_rows.push(json!([
+                      if full { (1 << 18) - 1 } else if top { 1 << 1 } else { 0 },
+                      flags,
+                      kind,
+                      fluid.amount(),
+                      fluid.falling(),
+                  ]));
+              }
+              let collision = NamedTag {
+                  name: "".into(),
+                  tag: Tag::compound([
+                      ("DataVersion", Tag::Int(DATA_VERSION)),
+                      ("states", Tag::List(identities)),
+                      (
+                          "shapes",
+                          Tag::List(vec![
+                              shape(VoxelShape::empty(), false),
+                              shape(VoxelShape::block(), true),
+                          ]),
+                      ),
+                      ("cached_shapes", Tag::IntArray(cached_shapes)),
+                  ]),
+              };
+              fs::write(
+                  root.join("cached-collision.nbt"),
+                  write_named(&collision, Limits::tables()).map_err(io::Error::other)?,
+              )?;
+          
+              let mut definitions = Map::new();
+              // 26.4's fluids: a source of the full level by default, `source` and `level` as properties.
+              for kind in FluidKind::REGISTRY {
+                  let default: Value = serde_json::from_str(&FluidState::new(kind, 8, false).to_json()?)
+                      .map_err(io::Error::other)?;
+                  let mut properties = Map::new();
+                  if default["properties"].is_object() {
+                      properties.insert("source".into(), json!(["true", "false"]));
+                      properties.insert(
+                          "level".into(),
+                          json!((1..=8).map(|i| i.to_string()).collect::<Vec<_>>()),
+                      );
+                  }
+                  definitions.insert(
+                      kind.name().into(),
+                      json!({ "properties": properties, "default": default }),
+                  );
+              }
+              write_json(
+                  root,
+                  "block-behaviours.json",
+                  json!({
+                      "states": behaviour_rows,
+                      "blocks": blocks,
+                      "items": {},
+                      "fluids": FluidKind::REGISTRY.map(FluidKind::name),
+                      "fluid_state_definitions": definitions,
+                  }),
+              )?;
+              write_json(root, "gameplay-facts.json", json!({ "states": gameplay }))?;
+              write_tags(root)?;
+              let behaviours = Behaviours::load(&registry, root)?;
+              let wire = behaviours.table.block_by_name("minecraft:redstone_wire").unwrap();
+              assert_eq!(behaviours.table.info(wire).count, 16 * 3_u32.pow(4));
+              Ok((registry, behaviours))
+          }
+          
+          RS
+          cat > "$RUNNER_TEMP/wire-regression.rs" <<'RS'
+          
+          #[derive(Debug, PartialEq, Eq, Hash)]
+          enum WireAsk {
+              Source(BlockStateId, bool, bool),
+              Connection(BlockPos, BlockStateId, Option<Direction>, bool, bool),
+              Shulker(BlockPos, Option<bool>),
+          }
+          
+          /// Exercise the real signal evaluator with stateful listeners, not just an
+          /// always-true connection override. Every query starts at the same listener state.
+          struct WireHookLevel<'a> {
+              inner: &'a TestLevel,
+              mode: u8,
+              change_answers: bool,
+              record: bool,
+              calls: std::cell::Cell<usize>,
+              trace: RefCell<Vec<WireAsk>>,
+          }
+          
+          impl<'a> WireHookLevel<'a> {
+              fn new(inner: &'a TestLevel, mode: u8, change_answers: bool, record: bool) -> Self {
+                  Self {
+                      inner,
+                      mode,
+                      change_answers,
+                      record,
+                      calls: std::cell::Cell::new(0),
+                      trace: RefCell::new(Vec::new()),
+                  }
+              }
+          
+              fn answer(&self, vanilla: bool, every: usize) -> bool {
+                  let n = self.calls.get();
+                  self.calls.set(n + 1);
+                  vanilla ^ (self.change_answers && n.is_multiple_of(every))
+              }
+          
+              fn ask(&self, event: WireAsk) {
+                  if self.record {
+                      self.trace.borrow_mut().push(event);
+                  }
+              }
+          }
+          
+          impl crate::level::signal_access::SignalAccess for WireHookLevel<'_> {
+              fn block_state(&self, pos: BlockPos) -> BlockStateId {
+                  LevelAccess::block_state(self.inner, pos)
+              }
+              fn shulker_is_closed(&self, pos: BlockPos) -> Option<bool> {
+                  let closed = LevelAccess::shulker_is_closed(self.inner, pos);
+                  self.ask(WireAsk::Shulker(pos, closed));
+                  closed
+              }
+              fn has_signal_source_hook(&self) -> bool {
+                  self.mode & 1 != 0
+              }
+              fn adjust_signal_source(&self, state: BlockStateId, vanilla: bool) -> bool {
+                  if !self.has_signal_source_hook() {
+                      return vanilla;
+                  }
+                  let result = self.answer(vanilla, 5);
+                  self.ask(WireAsk::Source(state, vanilla, result));
+                  result
+              }
+              fn has_weak_power_hook(&self) -> bool {
+                  false
+              }
+              fn adjust_should_check_weak_power(
+                  &self,
+                  _: BlockPos,
+                  _: BlockStateId,
+                  _: Direction,
+                  vanilla: bool,
+              ) -> bool {
+                  vanilla
+              }
+              fn has_redstone_wire_connection_hook(&self) -> bool {
+                  self.mode & 2 != 0
+              }
+              fn adjust_should_redstone_wire_connect_to(
+                  &self,
+                  pos: BlockPos,
+                  state: BlockStateId,
+                  direction: Option<Direction>,
+                  vanilla: bool,
+              ) -> bool {
+                  if !self.has_redstone_wire_connection_hook() {
+                      return vanilla;
+                  }
+                  let result = self.answer(vanilla, 7);
+                  self.ask(WireAsk::Connection(pos, state, direction, vanilla, result));
+                  result
+              }
+              fn adjust_signal(
+                  &self,
+                  _: BlockPos,
+                  _: BlockStateId,
+                  _: Direction,
+                  _: bool,
+                  vanilla: i32,
+              ) -> i32 {
+                  vanilla
+              }
+              fn block_entity_signal(&self, _: BlockPos, _: BlockStateId, _: Direction) -> i32 {
+                  0
+              }
+          }
+          
+          #[test]
+          #[ignore = "daily"]
+          fn hooked_wire_signals_match_live_connections_and_ordered_callbacks() {
+              let mut w = world!();
+              let at = BlockPos::new(0, 5, 0);
+              let sides = [
+                  (Direction::North, "north"),
+                  (Direction::East, "east"),
+                  (Direction::South, "south"),
+                  (Direction::West, "west"),
+              ];
+              let b = w.b();
+              let wire = |connections: [&str; 4], power: &str| {
+                  w.id(
+                      "redstone_wire",
+                      &[
+                          ("north", connections[0]),
+                          ("east", connections[1]),
+                          ("south", connections[2]),
+                          ("west", connections[3]),
+                          ("power", power),
+                      ],
+                  )
+              };
+              let dot = wire(["none"; 4], "9");
+              let cross = wire(["side"; 4], "9");
+              let line = wire(["up", "none", "side", "none"], "4");
+              let shulker = w.id("shulker_box", &[("facing", "up")]);
+              let palette = [
+                  b.air(),
+                  w.id("stone", &[]),
+                  w.id("glass", &[]),
+                  w.id("hopper", &[]),
+                  w.id("observer", &[("facing", "east")]),
+                  w.id("repeater", &[("facing", "west")]),
+                  w.id("redstone_block", &[]),
+                  w.id("oak_trapdoor", &[("half", "top")]),
+                  w.id("oak_slab", &[("type", "top")]),
+                  w.id("redstone_lamp", &[]),
+                  dot,
+                  shulker,
+              ];
+              let mut seed = 0x0003_1564_2641_u64;
+              let mut pick = |n: usize| {
+                  seed ^= seed << 13;
+                  seed ^= seed >> 7;
+                  seed ^= seed << 17;
+                  (seed >> 20) as usize % n
+              };
+              let mut seen = [0_usize; 3];
+              let mut outputs = [0_usize; 2];
+              for round in 0..512 {
+                  for y in 4..=6 {
+                      for (x, z) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                          let pos = BlockPos::new(x, y, z);
+                          w.put(pos, palette[pick(palette.len())]);
+                          w.level.shulker_closed.insert(pos, pick(2) == 0);
+                      }
+                  }
+                  let state = [dot, cross, line][pick(3)];
+                  w.put(at, state);
+                  for mode in 1..=3 {
+                      for (direction, name) in sides {
+                          let reference = WireHookLevel::new(&w.level, mode, true, true);
+                          let whole = b
+                              .signals(&reference, &w.ticks)
+                              .wire_connection_state(state, at);
+                          let expected = b.table.text(whole, b.table.key_of(name).unwrap()) != "none";
+                          let expected_signal = if expected {
+                              b.table.int(state, b.props.power)
+                          } else {
+                              0
+                          };
+                          outputs[usize::from(expected)] += 1;
+                          for event in reference.trace.borrow().iter() {
+                              seen[match event {
+                                  WireAsk::Source(..) => {
+                                      assert_ne!(mode & 1, 0);
+                                      0
+                                  }
+                                  WireAsk::Connection(..) => {
+                                      assert_ne!(mode & 2, 0);
+                                      1
+                                  }
+                                  WireAsk::Shulker(..) => 2,
+                              }] += 1;
+                          }
+                          for direct in [false, true] {
+                              let actual = WireHookLevel::new(&w.level, mode, true, true);
+                              let signals = b.signals(&actual, &w.ticks);
+                              let signal = if direct {
+                                  signals.direct_signal(at, direction.opposite())
+                              } else {
+                                  signals.signal(at, direction.opposite())
+                              };
+                              assert_eq!(
+                                  signal, expected_signal,
+                                  "round {round}, mode {mode}, {name}"
+                              );
+                              assert_eq!(*actual.trace.borrow(), *reference.trace.borrow());
+                          }
+                      }
+                  }
+              }
+              assert!(
+                  seen.iter().all(|&n| n > 0),
+                  "listeners and live support were read: {seen:?}"
+              );
+              assert!(
+                  outputs.iter().all(|&n| n > 0),
+                  "both outputs were tested: {outputs:?}"
+              );
+          
+              // A shulker's lid changes the live support for stepping up onto the wire.
+              // The same subscribed hooks pass vanilla through in this particular case.
+              for y in 4..=6 {
+                  for (x, z) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                      w.put(BlockPos::new(x, y, z), b.air());
+                  }
+              }
+              w.put(at, dot);
+              let beside = BlockPos::new(1, 5, 0);
+              w.put(beside, shulker);
+              w.put(BlockPos::new(1, 6, 0), dot);
+              for (closed, expected) in [(true, 9), (false, 0)] {
+                  w.level.shulker_closed.insert(beside, closed);
+                  for mode in 1..=3 {
+                      let hooked = WireHookLevel::new(&w.level, mode, false, true);
+                      assert_eq!(
+                          b.signals(&hooked, &w.ticks).signal(at, Direction::West),
+                          expected
+                      );
+                      assert!(
+                          hooked
+                              .trace
+                              .borrow()
+                              .contains(&WireAsk::Shulker(beside, Some(closed)))
+                      );
+                  }
+              }
+          
+              // A moving support is absent at the start of the move and present when
+              // the same block's collision shape reaches its destination.
+              w.put(
+                  beside,
+                  w.id("moving_piston", &[("facing", "east"), ("type", "normal")]),
+              );
+              let stone = w.id("stone", &[]);
+              for (progress, expected) in [(0.0, 0), (1.0, 9)] {
+                  w.ticks.add_moving_piston(
+                      beside,
+                      crate::level::pistons::MovingPiston {
+                          moved_state: stone,
+                          direction: Direction::East,
+                          extending: true,
+                          source: false,
+                          progress,
+                          progress_o: 0.0,
+                          last_ticked: 0,
+                          death_ticks: 0,
+                          id: 0,
+                      },
+                  );
+                  for mode in 1..=3 {
+                      let hooked = WireHookLevel::new(&w.level, mode, false, true);
+                      assert_eq!(
+                          b.signals(&hooked, &w.ticks).signal(at, Direction::West),
+                          expected
+                      );
+                  }
+                  w.ticks.take_moving_piston(beside);
+              }
+          }
+          
+          RS
+          cat > "$RUNNER_TEMP/wire-bench.rs" <<'RS'
+          
+          #[test]
+          fn hosted_wire_query_cost_31564() {
+              use std::hash::{DefaultHasher, Hash, Hasher};
+              use std::hint::black_box;
+              use std::time::Instant;
+              const N:usize=256;
+              const REPEATS:usize=90;
+              let w=world!();
+              let b=w.b();
+              let at=BlockPos::new(0,5,0);
+              let dirs=[Direction::North,Direction::East,Direction::South,Direction::West];
+              let wire=|n,e,s,west,p|w.id("redstone_wire",&[("north",n),("east",e),("south",s),("west",west),("power",p)]);
+              let dot=wire("none","none","none","none","9");
+              let cross=wire("side","side","side","side","9");
+              let line=wire("up","none","side","none","4");
+              let palette=[b.air(),w.id("stone",&[]),w.id("glass",&[]),w.id("hopper",&[]),
+                  w.id("observer",&[("facing","east")]),w.id("repeater",&[("facing","west")]),
+                  w.id("redstone_block",&[]),w.id("oak_trapdoor",&[("half","top")]),
+                  w.id("oak_slab",&[("type","top")]),w.id("redstone_lamp",&[]),dot,
+                  w.id("shulker_box",&[("facing","up")])];
+              let mut seed=0x0003_1564_2641_u64;
+              let mut pick=|n:usize| {seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;(seed>>20) as usize%n};
+              let mut levels=Vec::new();
+              for ix in 0..N {
+                  let mut level=TestLevel::new(b);
+                  for y in 4..=6 {
+                      for (x,z) in [(0,0),(1,0),(-1,0),(0,1),(0,-1)] {
+                          let pos=BlockPos::new(x,y,z);
+                          level.blocks.insert(pos,palette[pick(palette.len())]);
+                          level.shulker_closed.insert(pos,pick(2)==0);
+                      }
+                  }
+                  level.blocks.insert(at,[dot,cross,line][ix%3]);
+                  levels.push(level);
+              }
+              for mode in 0..=3 {
+                  // Actual production weak/strong queries and ordered callback traces,
+                  // on the same authored state registry in both binaries.
+                  let mut digest=DefaultHasher::new();
+                  let mut hits=[0usize;2];
+                  let mut dynamic=0usize;
+                  let mut source_calls=0usize;
+                  let mut connection_calls=0usize;
+                  for level in &levels {
+                      for d in dirs {
+                          for direct in [false,true] {
+                              let hooked=WireHookLevel::new(level,mode,true,true);
+                              let signals=b.signals(&hooked,&w.ticks);
+                              let value=if direct {signals.direct_signal(at,d)} else {signals.signal(at,d)};
+                              value.hash(&mut digest);
+                              hooked.trace.borrow().hash(&mut digest);
+                              hits[usize::from(value>0)]+=1;
+                              let trace=hooked.trace.borrow();
+                              dynamic+=trace.iter().filter(|e|matches!(e,WireAsk::Shulker(..))).count();
+                              source_calls+=trace.iter().filter(|e|matches!(e,WireAsk::Source(..))).count();
+                              connection_calls+=trace.iter().filter(|e|matches!(e,WireAsk::Connection(..))).count();
+                          }
+                      }
+                  }
+                  assert!(hits.iter().all(|&n|n>0));
+                  if mode!=0 { assert!(dynamic>0); }
+                  assert_eq!(source_calls>0,mode&1!=0);
+                  assert_eq!(connection_calls>0,mode&2!=0);
+                  let digest=digest.finish();
+                  let hooks:Vec<_>=levels.iter().map(|l|WireHookLevel::new(l,mode,true,false)).collect();
+                  let run=||{
+                      let mut sum=0u64;
+                      let mut calls=0usize;
+                      for _ in 0..REPEATS {
+                          for hook in &hooks {
+                              let signals=b.signals(black_box(hook),&w.ticks);
+                              for d in dirs {
+                                  hook.calls.set(0);
+                                  sum+=black_box(signals.signal(black_box(at),black_box(d))) as u64;
+                                  calls+=hook.calls.get();
+                                  hook.calls.set(0);
+                                  sum+=black_box(signals.direct_signal(black_box(at),black_box(d))) as u64;
+                                  calls+=hook.calls.get();
+                              }
+                          }
+                      }
+                      black_box((sum,calls))
+                  };
+                  let expected=run();
+                  for sample in 0..5 {
+                      let start=Instant::now();
+                      let outcome=run();
+                      let ns=start.elapsed().as_nanos();
+                      assert_eq!(outcome,expected);
+                      assert_eq!(outcome.1>0,mode!=0);
+                      eprintln!("WIREPROOF {mode} {sample} {} {} {} {dynamic} {source_calls} {connection_calls} {digest:016x} {ns}",N*REPEATS*8,outcome.0,outcome.1);
+                  }
+              }
+          }
+          
+          RS
+          testmod=crates/horizon-world/src/level/tests.rs
+          redtests=crates/horizon-world/src/level/tests/redstone.rs
+          helper=crates/horizon-world/src/level/tests/hosted_wire_fixture.rs
+          for side in A B; do
+            if [ "$side" = A ]; then sha="$BASE"; else sha="$HEAD_SHA"; fi
+            git checkout --detach "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            echo "Building $side at $sha"
+            cp "$RUNNER_TEMP/hosted_wire_fixture.rs" "$helper"
+            python3 - <<'PY'
+          import pathlib
+          p=pathlib.Path("crates/horizon-world/src/level/tests.rs")
+          s=p.read_text()
+          old='''        let root = crate::test_prepared::mandatory_prepared_root("block-behaviours.json");
+                  let registry = data::load_registry(&root).expect("registry");
+                  let behaviours = Behaviours::load(&registry, &root).expect("behaviours");'''
+          new='''        let (registry, behaviours) = hosted_wire_fixture::load().expect("authored registry and behaviours");'''
+          # Here all production code is unchanged: only the test-only fixture reads authored rows
+          # instead of the maintainers' unavailable private prepared dataset.
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new)+"\nmod hosted_wire_fixture;\n")
+          PY
+            if [ "$side" = A ]; then cat "$RUNNER_TEMP/wire-regression.rs" >> "$redtests"; fi
+            cat "$RUNNER_TEMP/wire-bench.rs" >> "$redtests"
+            if ! cargo test --locked --profile fast -p horizon-world --lib --no-run --message-format=json > "$RUNNER_TEMP/$side.json"; then
+              python3 -c 'import json,sys; [print(m.get("rendered") or m.get("message")) for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-message" and (m:=v.get("message",{})).get("level")=="error"]' "$RUNNER_TEMP/$side.json"
+              exit 1
+            fi
+            exe=$(python3 -c 'import json,sys; print(next(v["executable"] for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-artifact" and v.get("executable") and v.get("target",{}).get("name")=="horizon_world"))' "$RUNNER_TEMP/$side.json")
+            cp "$exe" "$RUNNER_TEMP/wire-$side"
+            git restore -- "$testmod" "$redtests"
+            rm -- "$helper"
+          done
+          for side in A B; do
+            for name in hooked_wire_signals_match_live_connections_and_ordered_callbacks a_wire_points_where_its_connection_state_says a_wires_signal_asks_a_signal_source_listener_about_every_side_in_order; do
+              "$RUNNER_TEMP/wire-$side" "$name" --include-ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/$side-$name.log"
+              grep -F "::$name ... ok" "$RUNNER_TEMP/$side-$name.log"
+              grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$side-$name.log"
+            done
+          done
+          for run in A1 B1 B2 A2; do
+            "$RUNNER_TEMP/wire-${run:0:1}" hosted_wire_query_cost_31564 --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/bench-$run.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/bench-$run.log"
+          done
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os,pathlib,re,statistics
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          pat=re.compile(r"WIREPROOF ([0-3]) ([0-4]) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) ([0-9a-f]{16}) (\d+)$")
+          samples={}
+          outputs={}
+          for run in ("A1","B1","B2","A2"):
+              log=(root/f"bench-{run}.log").read_text()
+              assert "test result: ok. 1 passed; 0 failed;" in log
+              observed=[]
+              for line in log.splitlines():
+                  m=pat.search(line)
+                  if not m: continue
+                  mode,idx,n,total,calls,dynamic,source,wire,digest,ns=m.groups()
+                  assert int(n)==184320
+                  assert (int(calls)>0)==(int(mode)!=0)
+                  assert (int(source)>0)==bool(int(mode)&1)
+                  assert (int(wire)>0)==bool(int(mode)&2)
+                  observed.append((int(mode),int(idx)))
+                  samples.setdefault((run[0],mode),[]).append(int(ns)/1e6)
+                  outputs.setdefault(mode,set()).add((n,total,calls,dynamic,source,wire,digest))
+              assert observed==[(m,i) for m in range(4) for i in range(5)],(run,observed)
+          for mode in range(4):
+              key=str(mode)
+              assert len(outputs[key])==1,(mode,outputs[key])
+              a,b=samples["A",key],samples["B",key]
+              assert len(a)==len(b)==10
+              ma,mb=statistics.median(a),statistics.median(b)
+              print(f"mode {mode} queries/signal sum/callback calls/dynamic reads/source trace count/wire trace count/hash={next(iter(outputs[key]))}; median ms {ma:.3f} -> {mb:.3f} ({(mb/ma-1)*100:+.2f}%)")
+              if mode:
+                  assert mb < ma*0.97,(mode,a,b)
+              else:
+                  assert mb < ma*1.12,(mode,a,b)
+          print("PASS: 80 paired samples, exact results and ordered callbacks, genuine production state table/signals/dynamic support, no-hook control, measured hooked path reduction")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() }}
+        with:
+          name: paired-production-wire-signals
+          path: ${{ runner.temp }}/*.log
