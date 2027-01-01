@@ -5,6 +5,8 @@ name: self-check
 # repository's own branches have `checks`. A branch's first run compiles everything; later ones find their third-party
 # crates in the fork's Actions cache (docs/ci-runners.md#forks).
 on:
+  push:
+    branches: ['ci/32615-e592eee8']
   workflow_dispatch:
     inputs:
       upstream:
@@ -31,15 +33,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: e592eee8eb6c80e57ee6abcad27870f1a04b087d
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - name: Verify formatting before resource-intensive jobs
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh
+          rustup default stable
+          rustfmt --edition 2024 --check crates/horizon-client/src/lan/conn/shared_frames.rs crates/horizon-client/src/lan/chunks.rs
       # Every job checks against this one commit, however far the main repository moves meanwhile.
       - name: Which parts does this branch need?
         id: parts
         run: |
-          git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" main
-          base=$(git rev-parse FETCH_HEAD)
+          test "$(git rev-parse HEAD)" = "e592eee8eb6c80e57ee6abcad27870f1a04b087d"
+          base=4d9decd76bfd7dc1b160588d441fb77301877cf0
           parts=$(python3 tools/pr_ready.py --base "$base" --list-parts)
           printf 'base=%s\nparts=%s\n' "$base" "$parts" | tee -a "$GITHUB_OUTPUT"
   part:
@@ -65,6 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: e592eee8eb6c80e57ee6abcad27870f1a04b087d
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -101,6 +113,53 @@ jobs:
           sudo chmod 600 /mnt/self-check.swap
           sudo mkswap /mnt/self-check.swap > /dev/null
           sudo swapon /mnt/self-check.swap
+      - name: Verify exact head
+        run: test "$(git rev-parse HEAD)" = "e592eee8eb6c80e57ee6abcad27870f1a04b087d"
+      - name: Check port ledger
+        if: matrix.part == 'rules'
+        run: |
+          hash=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["client_sha1"])')
+          curl -fsSL --retry 3 "https://piston-data.mojang.com/v1/objects/$hash/client.jar" -o "$RUNNER_TEMP/client.jar"
+          echo "$hash  $RUNNER_TEMP/client.jar" | sha1sum --check
+          python3 tools/port_ledger.py build --jar "$RUNNER_TEMP/client.jar"
+          python3 tools/port_ledger.py check --base "$BASE"
+      - name: Execute selected network regressions
+        if: matrix.part == 'client-lib-tests'
+        shell: bash
+        run: |
+          for name in warmup_respects_owned_shared_and_legacy_frame_admission shared_frames_are_the_frames_compressed_here a_body_compressed_now_is_not_compressed_again a_batch_encodes_each_shared_section_once shared_bodies_reach_every_player_in_order a_socket_carries_packets_both_ways_in_order_then_disconnects a_run_is_written_as_its_packets_are a_close_ends_a_disconnect_the_client_does_not_take; do
+            cargo test --locked -p horizon-client-lib --lib "$name" -- --include-ignored | tee "$RUNNER_TEMP/$name.log"
+            grep -F "::$name ... ok" "$RUNNER_TEMP/$name.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$name.log"
+          done
+      - name: Check that the regression catches a skipped adaptive shared warm-up
+        if: matrix.part == 'client-lib-tests'
+        shell: bash
+        run: |
+          f=crates/horizon-client/src/lan/conn/shared_frames.rs
+          trap 'git restore -- "$f"' EXIT
+          python3 - <<'PY'
+          import pathlib
+          p=pathlib.Path("crates/horizon-client/src/lan/conn/shared_frames.rs")
+          s=p.read_text()
+          old="if self.uses_cache(shared) {\n            let _ = self.contents"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,"if !self.adaptive {\n            let _ = self.contents",1))
+          PY
+          set +e
+          cargo test --locked -p horizon-client-lib --lib warmup_respects_owned_shared_and_legacy_frame_admission -- --include-ignored > "$RUNNER_TEMP/warmup-mutant.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/warmup-mutant.log"
+          test "$status" -eq 101
+          grep -F 'test lan::conn::shared_frames::tests::warmup_respects_owned_shared_and_legacy_frame_admission ... FAILED' "$RUNNER_TEMP/warmup-mutant.log"
+          grep -F 'left: (0, 0)' "$RUNNER_TEMP/warmup-mutant.log"
+          grep -E 'right: \(1, [1-9][0-9]*\)' "$RUNNER_TEMP/warmup-mutant.log"
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' "$RUNNER_TEMP/warmup-mutant.log"
+          git restore -- "$f"
+          trap - EXIT
+          git diff --exit-code
+          echo "PASS: deliberate skipped-adaptive-shared-warmup mutant was rejected by the new census assertion"
       - name: Run this part
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
@@ -121,6 +180,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: e592eee8eb6c80e57ee6abcad27870f1a04b087d
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -133,3 +193,295 @@ jobs:
         run: |
           git fetch --no-tags --filter=blob:none "https://github.com/$UPSTREAM.git" "$BASE"
           python3 tools/pr_ready.py --base "$BASE" --merge "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+  production-proof:
+    name: Production chunk workers and loopback TCP delivery
+    if: github.repository != 'horizon-rust/horizon'
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_FAST_DEBUG: "0"
+      CARGO_NET_RETRY: "5"
+      CARGO_TERM_COLOR: never
+      HORIZON_NO_AUDIO: "1"
+      HORIZON_LAUNCHER_NO_SELF_UPDATE: "1"
+      BASE: 4d9decd76bfd7dc1b160588d441fb77301877cf0
+      HEAD_SHA: e592eee8eb6c80e57ee6abcad27870f1a04b087d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e592eee8eb6c80e57ee6abcad27870f1a04b087d
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Install Rust and headers
+        env:
+          HOSTED: "true"
+          HORIZON_NO_SCCACHE: "1"
+        run: |
+          tools/ci/install_rust.sh libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev
+          rustup default stable
+          rustc -Vv
+          lscpu
+          sudo fallocate -l 12G /mnt/net-proof.swap
+          sudo chmod 600 /mnt/net-proof.swap
+          sudo mkswap /mnt/net-proof.swap > /dev/null
+          sudo swapon /mnt/net-proof.swap
+      - name: Build identical real loopback fixture on exact base and head; run ABBA policy controls
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/net-probe.rs" <<'RS'
+          
+          #[cfg(test)]
+          mod hosted_tcp_chunk_warmup_31558 {
+              use super::*;
+              use crate::{
+                  chunk::{Chunk, Light},
+                  lan::{Body, chunks::ChunkEncoder, io_pool::{self, End, Outbox, Session, Verdict}},
+                  world::World,
+              };
+              use horizon_protocol::{buf::Reader, connection::Connection, registry::Builtin, packets::play};
+              use horizon_world::registry::BlockStateId;
+              use sha2::{Digest, Sha256};
+          
+              struct Quiet(std::sync::mpsc::Sender<()>);
+              impl Session for Quiet {
+                  fn packet(&mut self, _: i32, _: Vec<u8>) -> Verdict { Verdict::Go }
+                  fn tick(&mut self, _: Instant) -> Option<Vec<u8>> { None }
+                  fn left(&mut self, _: String) {}
+                  fn closed(&mut self) { let _=self.0.send(()); }
+              }
+          
+              struct Peer {
+                  client: horizon_protocol::connection::ConnReader,
+                  outbox: Arc<Outbox>,
+                  pending: Arc<AtomicUsize>,
+                  closed: std::sync::mpsc::Receiver<()>,
+              }
+              fn peer(threshold: i32) -> Peer {
+                  let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                  let raw=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                  raw.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+                  socket2::SockRef::from(&raw).set_recv_buffer_size(64<<10).unwrap();
+                  let mut client=Connection::from_stream(raw).unwrap();
+                  let sock=listener.accept().unwrap().0;
+                  socket2::SockRef::from(&sock).set_send_buffer_size(16<<10).unwrap();
+                  let mut server=Connection::from_stream(sock).unwrap();
+                  if threshold>=0 {
+                      client.set_compression(threshold);
+                      server.set_compression(threshold);
+                  }
+                  let pending=Arc::new(AtomicUsize::new(0));
+                  let outbox=Outbox::new(pending.clone(),true).unwrap();
+                  let (tx,closed)=std::sync::mpsc::channel();
+                  let (socket, reader, writer)=server.detach();
+                  io_pool::adopt(socket,(reader,writer),outbox.clone(),Box::new(Quiet(tx)),Duration::from_secs(30));
+                  let (client, _writer)=client.split();
+                  Peer {client,outbox,pending,closed}
+              }
+              fn counter(text:&str, name:&str)->usize {
+                  text.split_whitespace().find_map(|v| v.strip_prefix(name).and_then(|v| v.parse().ok())).unwrap()
+              }
+          
+              #[test]
+              fn real_chunk_workers_and_tcp_writers() {
+                  const N:usize=24;
+                  let policy=std::env::var("NET_PROOF_POLICY").unwrap_or_else(|_| "default".into());
+                  let cases:&[&str]=if policy=="default" {
+                      &["owned","shared","mixed","deferred","plain","high"]
+                  } else {
+                      &["owned","shared","mixed","deferred"]
+                  };
+                  let builtin=Builtin::parse(r#"{"minecraft:block_entity_type":{"entries":{}}}"#).unwrap();
+                  let encoder=ChunkEncoder::new(
+                      ["minecraft:air","minecraft:stone"].map(|n| (Arc::<str>::from(n),false)),
+                      &builtin,&[],&[],
+                  );
+                  let mut world=World::new(BlockStateId(0),0);
+                  let mut chunks=Vec::new();
+                  let mut rng=0x31558_26_4_1_u64;
+                  for x in 0..N as i32 {
+                      let mut chunk=Chunk::empty(x,0);
+                      chunk.lit=true;
+                      chunk.set(1,chunk.min_y()+3,2,1);
+                      for section in &mut chunk.sections {
+                          let light=std::array::from_fn(|_| {
+                              rng^=rng<<13;
+                              rng^=rng>>7;
+                              rng^=rng<<17;
+                              rng as u8
+                          });
+                          Arc::make_mut(section).light=Light::full(&light);
+                      }
+                      let chunk=Arc::new(chunk);
+                      world.chunks.insert((x,0),chunk.clone());
+                      chunks.push(chunk);
+                  }
+                  let cols:Vec<_>=chunks.iter().map(|x| &**x).collect();
+                  let expected:Vec<Vec<u8>>=cols.iter().map(|c| encoder.body_in(c,&world)).collect();
+                  assert!(expected.iter().all(|b| b.len()>=SHARED_FRAME_MIN), "large real chunk bodies required");
+                  let stats=chunk_cache::stats();
+                  for &case in cases {
+                      let threshold=match case {"plain"=>-1,"high"=>1_000_000,_=>256};
+                      for sample in 0..3 {
+                          forget_shared_frames();
+                          REMOTE_THRESHOLD.store(threshold,Ordering::Relaxed);
+                          let shared=|i:usize| case=="shared" || (case=="mixed" && i%2==0);
+                          if case=="shared" || case=="mixed" { chunk_cache::note_overlap(); }
+                          let mut later=crate::fast_hash::FxHashSet::default();
+                          if case=="deferred" { later.extend(0..N); }
+                          let before=stats.compressions.load(Ordering::Relaxed);
+                          let start=Instant::now();
+                          let bodies=encoder.bodies_sending(&cols,&world,&|_,_|None,shared,later);
+                          let warm_ms=start.elapsed().as_secs_f64()*1000.0;
+                          assert_eq!(bodies.len(),N);
+                          for (i,b) in bodies.iter().enumerate() {
+                              assert_eq!(&**b,expected[i].as_slice());
+                              assert_eq!(matches!(b,Body::Shared(_)),shared(i));
+                          }
+                          let warmed=stats.compressions.load(Ordering::Relaxed)-before;
+                          let mut routes=vec![(0..N).collect::<Vec<_>>()];
+                          if case=="shared" || case=="mixed" {
+                              routes.push((0..N).filter(|&i|shared(i)).collect());
+                          }
+                          let mut peers:Vec<_>=routes.iter().map(|_|peer(threshold)).collect();
+                          let send_start=Instant::now();
+                          for (peer,route) in peers.iter().zip(&routes) {
+                              let queue:Vec<Body>=route.iter().map(|&i| bodies[i].clone()).collect();
+                              let cost=queue.iter().map(|b|io_pool::charge(b.retained())).sum();
+                              peer.pending.fetch_add(cost,Ordering::Relaxed);
+                              // The real graceful termination path is attached to a non-empty final batch.
+                              peer.outbox.send(queue,Some(End::Disconnect));
+                          }
+                          // Deliberately let the bounded real sockets fill, then drain.
+                          std::thread::sleep(Duration::from_millis(40));
+                          let mut digest=Sha256::new();
+                          let mut packets=0usize;
+                          let mut stalls=0usize;
+                          let mut wire_bytes=0usize;
+                          for (ix,(peer,route)) in peers.iter_mut().zip(&routes).enumerate() {
+                              for &i in route {
+                                  let framed=peer.client.recv_framed().unwrap();
+                                  let (id,payload)=(framed.id,framed.payload);
+                                  match framed.compressed {
+                                      Some(contents) => {
+                                          assert_eq!(threshold,256);
+                                          digest.update((contents.len() as u32).to_le_bytes());
+                                          digest.update(contents);
+                                      }
+                                      None => {
+                                          assert_ne!(threshold,256);
+                                          digest.update(0_u32.to_le_bytes());
+                                      }
+                                  }
+                                  let mut reader=Reader::new(&expected[i]);
+                                  assert_eq!(id,reader.varint().unwrap());
+                                  assert_eq!(payload.as_slice(),&expected[i][reader.position()..]);
+                                  let play::Clientbound::LevelChunkWithLight(packet)=play::Clientbound::decode(id,&payload).unwrap() else {
+                                      panic!("expected decoded chunk packet");
+                                  };
+                                  assert_eq!((packet.x,packet.z),(i as i32,0));
+                                  digest.update((ix as u32).to_le_bytes());
+                                  digest.update(id.to_le_bytes());
+                                  digest.update((payload.len() as u32).to_le_bytes());
+                                  digest.update(&payload);
+                                  packets+=1;
+                              }
+                              let eof=peer.client.recv().unwrap_err();
+                              assert!(eof.is_end_of_stream(), "expected EOF after final queued body: {eof}");
+                              assert!(peer.client.at_frame_boundary());
+                              peer.closed.recv_timeout(Duration::from_secs(15)).unwrap();
+                              assert_eq!(peer.pending.load(Ordering::Relaxed),0);
+                              let info=peer.outbox.diagnostics();
+                              stalls+=counter(&info,"would_block=");
+                              wire_bytes+=counter(&info,"written_bytes=");
+                              assert_eq!(counter(&info,"output_remaining_bytes="),0);
+                          }
+                          let total=stats.compressions.load(Ordering::Relaxed)-before;
+                          let send_ms=send_start.elapsed().as_secs_f64()*1000.0;
+                          assert_eq!(packets,routes.iter().map(Vec::len).sum::<usize>());
+                          assert!(wire_bytes>0);
+                          assert!(stalls>0,"expected actual TCP WouldBlock with bounded sockets ({policy} {case})");
+                          let hash=format!("{:x}",digest.finalize());
+                          eprintln!("NETPROOF {policy} {case} {sample} {warmed} {total} {packets} {wire_bytes} {stalls} {hash} {warm_ms:.3} {send_ms:.3}");
+                          REMOTE_THRESHOLD.store(-1,Ordering::Relaxed);
+                      }
+                  }
+              }
+          }
+          RS
+          source_file=crates/horizon-client/src/lan/conn/shared_frames.rs
+          for side in A B; do
+            if [ "$side" = A ]; then sha="$BASE"; else sha="$HEAD_SHA"; fi
+            git checkout --detach "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            echo "Building $side at $sha"
+            cat "$RUNNER_TEMP/net-probe.rs" >> "$source_file"
+            if ! cargo test --locked --profile fast -p horizon-client-lib --lib --no-run --message-format=json > "$RUNNER_TEMP/$side.json"; then
+              python3 -c 'import json,sys; [print(m.get("rendered") or m.get("message")) for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-message" and (m:=v.get("message",{})).get("level")=="error"]' "$RUNNER_TEMP/$side.json"
+              exit 1
+            fi
+            exe=$(python3 -c 'import json,sys; print(next(v["executable"] for line in open(sys.argv[1]) if (v:=json.loads(line)).get("reason")=="compiler-artifact" and v.get("executable") and v.get("target",{}).get("name")=="horizon_client_lib"))' "$RUNNER_TEMP/$side.json")
+            cp "$exe" "$RUNNER_TEMP/probe-$side"
+            git restore -- "$source_file"
+          done
+          for policy in default legacy noframes; do
+            if [ "$policy" = default ]; then export HORIZON_CHUNK_CACHE=""; else export HORIZON_CHUNK_CACHE="$policy"; fi
+            export NET_PROOF_POLICY="$policy"
+            for run in A1 B1 B2 A2; do
+              "$RUNNER_TEMP/probe-${run:0:1}" real_chunk_workers_and_tcp_writers --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/$policy-$run.log"
+              grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$policy-$run.log"
+            done
+          done
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          
+          import pathlib,statistics,os,re
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          cases_by_policy={"default":["owned","shared","mixed","deferred","plain","high"],"legacy":["owned","shared","mixed","deferred"],"noframes":["owned","shared","mixed","deferred"]}
+          samples={}
+          outs={}
+          pat=re.compile(r"NETPROOF (\w+) (\w+) ([0-2]) (\d+) (\d+) (\d+) (\d+) (\d+) ([0-9a-f]{64}) ([0-9.]+) ([0-9.]+)$")
+          for policy,cases in cases_by_policy.items():
+              for run in ("A1","B1","B2","A2"):
+                  contents=(root/(policy+"-"+run+".log")).read_text()
+                  assert "test result: ok. 1 passed; 0 failed;" in contents,(policy,run)
+                  rows=[]
+                  for line in contents.splitlines():
+                      m=pat.search(line)
+                      if not m:continue
+                      p,case,idx,warmed,total,packets,wire,stalls,digest,warmms,sendms=m.groups()
+                      assert p==policy and int(stalls)>0 and int(wire)>0
+                      rows.append((case,int(idx)))
+                      samples.setdefault((run[0],policy,case),[]).append((int(warmed),int(total),float(warmms),float(sendms),int(stalls)))
+                      outs.setdefault((policy,case),set()).add((packets,wire,digest))
+                  assert rows==[(case,i) for case in cases for i in range(3)],(policy,run,rows)
+          for policy,cases in cases_by_policy.items():
+              for case in cases:
+                  assert len(outs[policy,case])==1,(policy,case,outs[policy,case])
+                  a,b=samples["A",policy,case],samples["B",policy,case]
+                  assert len(a)==len(b)==6
+                  med=lambda s,k:statistics.median(row[k] for row in s)
+                  aw,bw=med(a,0),med(b,0);at,bt=med(a,1),med(b,1)
+                  print(f"{policy}/{case}: packets/bytes/hash={next(iter(outs[policy,case]))}; warm deflates {aw:.0f} -> {bw:.0f}; total deflates {at:.0f} -> {bt:.0f}; encode+warm ms {med(a,2):.3f} -> {med(b,2):.3f}; socket drain incl delayed read ms {med(a,3):.3f} -> {med(b,3):.3f}; WouldBlock >= {min(row[4] for row in a+b)}")
+                  if policy in ("default","noframes") and case=="owned":
+                      assert all(row[0]==24 and row[1]==48 for row in a),a
+                      assert all(row[0]==0 and row[1]==24 for row in b),b
+                  if policy=="default" and case=="mixed":
+                      assert all(row[0]==24 and row[1]==36 for row in a),a
+                      assert all(row[0]==12 and row[1]==24 for row in b),b
+                  if case=="deferred" or case in ("plain","high"):
+                      assert all(row[0]==0 for row in a+b)
+                      assert all(row[1]==(0 if case in ("plain","high") else 24) for row in a+b)
+                  if policy=="noframes" and case in ("shared","mixed"):
+                      assert all(row[0]==24 for row in a),a
+                      assert all(row[0]==(12 if case=="mixed" else 24) for row in b),b
+                  if policy=="legacy" and case in ("owned","mixed","shared") or policy=="default" and case=="shared":
+                      assert all(row[0]==24 and row[1]==24 for row in a+b),(policy,case,a,b)
+          print("PASS: all 168 case samples, 12 process invocations, real chunk encoder and TCP writer, identical decoded packet bodies/order, compressed frame contents and wire byte counts, actual backpressure, and exact compression count gates.")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() }}
+        with:
+          name: paired-real-chunk-tcp
+          path: ${{ runner.temp }}/*-[AB][12].log
