@@ -149,10 +149,18 @@ jobs:
                           let display = if left {DisplayContext::FirstPersonLeftHand} else {DisplayContext::FirstPersonRightHand};
                           let seed = if left {3} else {4};
                           let pose = item_pose(left, 0.0, 0.0, ItemPose::Swing);
-                          let centre = pose.transform_point3(glam::Vec3::ZERO);
+                          // Use a common face-on inspection camera for both actual posed models.
+                          // The prior Z-facing orthographic fixture saw only a 2-pixel-wide edge;
+                          // it hid the hook's change. Generated models occupy the unit cube.
+                          let reference_owner = OwnerState {fishing_cast_with_this_item:false,main_arm_left:main_left,..Default::default()};
+                          let reference = renderer.resolve(&view, display, Some(&reference_owner), None, seed, &NoEnv);
+                          assert_eq!(reference.layers.len(),1);
+                          let reference_transform = pose * reference.layers[0].matrix;
+                          assert!(reference_transform.determinant().abs() > 0.00001);
                           let camera = glam::Mat4::from_translation(glam::Vec3::new(0.0,0.0,0.5))
-                              * glam::Mat4::from_scale(glam::Vec3::new(1.75,1.75,0.15))
-                              * glam::Mat4::from_translation(-centre);
+                              * glam::Mat4::from_scale(glam::Vec3::new(1.8,1.8,0.2))
+                              * glam::Mat4::from_translation(-glam::Vec3::splat(0.5))
+                              * reference_transform.inverse();
                           let render = |cast: bool| {
                               let owner = OwnerState {fishing_cast_with_this_item:cast,main_arm_left:main_left,..Default::default()};
                               let context = Context {display,owner:Some(&owner),level:None,seed};
@@ -180,7 +188,9 @@ jobs:
                           };
                           let uncast=render(false);
                           let cast=render(true);
-                          assert_ne!(uncast.2,cast.2,"actual baked rod models must produce different pixels");
+                          let changed_pixels = uncast.2.chunks_exact(4).zip(cast.2.chunks_exact(4)).filter(|(a,b)|a!=b).count();
+                          println!("ROD_MODEL_CONTROLS main_left={main_left} hand_main={} uncast={} cast={} vertex_counts={}/{} visible={}/{} changed_pixels={changed_pixels}",hand==Hand::Main,uncast.0,cast.0,uncast.1,cast.1,uncast.3,cast.3);
+                          assert!(changed_pixels > 0,"actual baked rod models must produce different pixels");
                           let side=if main_left {"left_main"} else {"right_main"};
                           let which=if hand==Hand::Main {"main"} else {"off"};
                           let cases=[
